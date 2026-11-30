@@ -87,6 +87,7 @@ class HostApp {
   std::string currentId_;
   UINT_PTR rotationTimer_ = 0;
   UINT_PTR perfTimer_ = 0;
+  int healthRetries_ = 0;  // 连续「父窗口丢失」次数，超限就停手，避免每 3 秒重建一次窗口
   int lastSessionId_ = 0;
   bool appliedEnabled_ = false;      // last value pushed to the engine
   bool haveSavedWallpaper_ = false;  // we touched HKCU/desktop wallpaper -> must restore on exit

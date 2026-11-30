@@ -1,5 +1,5 @@
+#include <windows.h>  // must come first: WIN32_LEAN_AND_MEAN keeps shellapi.h out of it
 #include <shellapi.h>
-#include <windows.h>
 
 #include <cwchar>
 

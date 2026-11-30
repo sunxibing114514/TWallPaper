@@ -97,6 +97,30 @@ jobs:
             test.log
           if-no-files-found: ignore
 
+      # 沙箱侧无法下载 Actions 日志归档（502），把错误行同时写进 Job Summary 和一条 commit
+      # 评论，二者都能走普通 REST API 读到。
+      - name: Dump failure log
+        if: failure()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $parts = @()
+          foreach ($f in @("configure.log", "build.log", "test.log")) {
+            if (Test-Path $f) {
+              $parts += "### $f"
+              $hits = Get-Content $f | Where-Object { $_ -match ': error |error C[0-9]|error LNK|fatal error' } | Select-Object -First 40
+              if ($hits) { $parts += $hits } else { $parts += (Get-Content $f -Tail 30) }
+            }
+          }
+          $text = ($parts -join "`n")
+          $text | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $body = "CI failure log`n`n$text"
+          if ($body.Length -gt 60000) { $body = $body.Substring($body.Length - 60000) }
+          @{ body = $body } | ConvertTo-Json | Set-Content -Path payload.json -Encoding utf8
+          gh api --method POST "repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/comments" --input payload.json 2>&1 |
+            Select-Object -First 3
+
 
   # Package the freshly built binaries into a GitHub Release. Runs for a v* tag push, or when the
   # workflow is dispatched with a tag; ordinary pushes to main stay build-only.

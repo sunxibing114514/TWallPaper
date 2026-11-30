@@ -20,6 +20,7 @@ constexpr wchar_t kHostClass[] = L"TWallPaperHostWnd";
 constexpr UINT WM_APP_RUN = WM_APP + 1;
 constexpr UINT_PTR kRotationTimerId = 1;
 constexpr UINT_PTR kPerfTimerId = 2;
+constexpr UINT_PTR kHealthTimerId = 3;  // 3 秒一次：确认壁纸窗口还挂在真正的桌面宿主下面
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"TWallPaper";
 
@@ -168,6 +169,7 @@ bool HostApp::Init() {
   RebuildPlaylist();
   UpdateRotationTimer();
   UpdateTrayState();
+  SetTimer(hwnd_, kHealthTimerId, 3000, nullptr);
 
   const Config snap = cfg_.GetSnapshot();
   if (!snap.state.lastItemId.empty()) ShowItemById(snap.state.lastItemId, false);
@@ -182,6 +184,7 @@ void HostApp::Shutdown() {
   if (hwnd_) {
     if (rotationTimer_) KillTimer(hwnd_, kRotationTimerId);
     if (perfTimer_) KillTimer(hwnd_, (UINT_PTR)kPerfTimerId);
+    KillTimer(hwnd_, kHealthTimerId);
   }
   rotationTimer_ = 0;
   perfTimer_ = 0;
@@ -803,6 +806,7 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     LOGI("TaskbarCreated: explorer restarted, remounting");
     if (cfg_.GetSnapshot().trayIconEnabled) tray_.Add(h, nullptr, L"TWallPaper");
     PostPack(h, [this] {
+      healthRetries_ = 0;
       RemountDesktop();
       ReloadWatchers();
     });
@@ -820,6 +824,20 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == kRotationTimerId) {
         ShowNext(false);
+        return 0;
+      }
+      if (wp == kHealthTimerId) {
+        // Explorer 重启、父窗口被销毁、窗口被别的程序 reparent 时 TaskbarCreated 不一定送达，
+        // 没有这道检查桌面就会一直停在“没有壁纸”的状态。只动态等级才复挂，避免静态降级后反复重试。
+        if (IsDynamicLevel(mounter_.level()) && !mounter_.ParentAlive()) {
+          if (healthRetries_ < 5) {
+            ++healthRetries_;
+            LOGW("wallpaper host window lost (explorer restart?), remounting #%d", healthRetries_);
+            RemountDesktop();
+          }
+        } else {
+          healthRetries_ = 0;  // 正常挂载时清零，下次真的丢了还能救
+        }
         return 0;
       }
       if (wp == kPerfTimerId) {
