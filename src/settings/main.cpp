@@ -24,6 +24,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     LocalFree(argv);
   }
 
+  // 只允许一个设置窗口：第二次启动（托盘重复点击、第二个 Host 实例拉起）只把已有窗口叫到前面，
+  // 否则用户会看到两个一模一样的设置界面，还都连着同一个 Host。
+  HANDLE one = CreateMutexW(nullptr, TRUE, L"Local\\TWallPaper.Settings.SingleInstance");
+  if (one && GetLastError() == ERROR_ALREADY_EXISTS) {
+    for (int i = 0; i < 20; ++i) {
+      HWND existing = FindWindowW(L"TWallPaperSettings", nullptr);
+      if (existing) {
+        if (IsIconic(existing))
+          ShowWindow(existing, SW_RESTORE);
+        else
+          ShowWindow(existing, SW_SHOW);
+        SetForegroundWindow(existing);
+        break;
+      }
+      Sleep(100);  // the first instance may still be creating its window
+    }
+    CloseHandle(one);
+    tw::LogShutdown();
+    return 0;
+  }
+
   HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   int rc = 0;
   {
@@ -31,6 +52,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     rc = app.Run(inst, attachPid);
   }
   if (SUCCEEDED(hr)) CoUninitialize();
+  if (one) CloseHandle(one);
   tw::LogShutdown();
   return rc;
 }
