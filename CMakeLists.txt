@@ -105,6 +105,11 @@ if(TW_BUILD_TESTS)
     src/host/desktop/topology.cpp
   )
   target_link_libraries(tw_tests PRIVATE tw_common)
+  set_target_properties(tw_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/bin"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin"
+  )
   target_compile_definitions(tw_tests PRIVATE TW_TESTING=1)
   add_test(NAME tw_tests COMMAND tw_tests)
 endif()
