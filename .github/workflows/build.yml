@@ -26,11 +26,14 @@ jobs:
           cmake --version
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+          & $vswhere -latest -products * -property displayName
+          Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
 
       - name: Configure
         shell: pwsh
         run: |
-          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CONFIGURATION_TYPES=${{ matrix.config }} 2>&1 |
+          # No -G: use whatever Visual Studio the runner image ships (17 2022 or 18 2026).
+          cmake -S . -B build -A x64 -DCMAKE_CONFIGURATION_TYPES=${{ matrix.config }} 2>&1 |
             Tee-Object -FilePath configure.log
           $code = $LASTEXITCODE
           if ($code -ne 0) {
