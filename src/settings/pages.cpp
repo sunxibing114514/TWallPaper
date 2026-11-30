@@ -110,10 +110,11 @@ struct Pager {
 };
 
 std::wstring FolderLabel(const SettingsState& st, const std::string& id) {
-  for (const auto& f : st.cfg.folders)
-    if (f.id == id) return Utf8ToWide(FileNameOf(Utf8ToWide(f.path))).empty()
-                                ? Utf8ToWide(f.path)
-                                : FileNameOf(Utf8ToWide(f.path));
+  for (const auto& f : st.cfg.folders) {
+    if (f.id != id) continue;
+    const std::wstring name = FileNameOf(Utf8ToWide(f.path));
+    return name.empty() ? Utf8ToWide(f.path) : name;
+  }
   return L"(未选择文件夹)";
 }
 

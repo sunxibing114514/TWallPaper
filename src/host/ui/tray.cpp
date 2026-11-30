@@ -1,6 +1,7 @@
 #include "tray.h"
 
 #include <shellapi.h>
+#include <strsafe.h>
 
 #include "common/log.h"
 #include "common/util.h"
@@ -19,7 +20,7 @@ bool Tray::Add(HWND owner, HICON icon, const std::wstring& tip) {
   nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP | NIF_GUID;
   nid_.uCallbackMessage = kCallbackMsg;
   nid_.hIcon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
-  wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
+  StringCchCopyW(nid_.szTip, ARRAYSIZE(nid_.szTip), tip.c_str());
   nid_.guidItem = kTrayGuid;
   added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
   if (added_) {
@@ -37,7 +38,7 @@ void Tray::Remove() {
 
 void Tray::SetTip(const std::wstring& tip) {
   if (!added_) return;
-  wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
+  StringCchCopyW(nid_.szTip, ARRAYSIZE(nid_.szTip), tip.c_str());
   Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
 

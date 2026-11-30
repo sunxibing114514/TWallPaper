@@ -102,7 +102,7 @@ int App::Run(HINSTANCE inst, int attachPid) {
 bool App::InitGraphics() {
   if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put()))) return false;
   if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                 dw_.put_void())))
+                                 reinterpret_cast<IUnknown**>(dw_.put_void()))))
     return false;
   if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(wic_.put()))))
@@ -277,36 +277,36 @@ void App::Paint() {
   RECT rc{};
   GetClientRect(hwnd_, &rc);
   D2D1_SIZE_F size = rt_->GetSize();
-  ui.fill({0, 0, size.width, size.height}, 0, pal_.surface);
+  ui_.fill({0, 0, size.width, size.height}, 0, pal_.surface);
 
-  ui.begin(rt_.get(), pal_, input_, dt, scale_);
-  if (!pendingToast_.empty()) ui.snackbar(pendingToast_);
-  DrawRail(ui, kRailW * scale_, size.height);
+  ui_.begin(rt_.get(), pal_, input_, dt, scale_);
+  if (!pendingToast_.empty()) ui_.snackbar(pendingToast_);
+  DrawRail(ui_, kRailW * scale_, size.height);
 
   float contentX = (kRailW + kPad) * scale_;
   float contentW = size.width - contentX - kPad * scale_;
   float top = kTopH * scale_;
 
   // Top bar with page name + window buttons.
-  ui.text({contentX, 14 * scale_, contentX + contentW * 0.6f, top - 8},
+  ui_.text({contentX, 14 * scale_, contentX + contentW * 0.6f, top - 8},
           PageName(page_), 15, pal_.onSurface);
   if (!state_.connected)
-    ui.text({contentX, top - 24 * scale_, contentX + contentW, top - 4},
+    ui_.text({contentX, top - 24 * scale_, contentX + contentW, top - 4},
             L"未连接 Host：请确认 TWallPaper.Host.exe 正在运行", 11, pal_.error);
 
   Rect closeBtn{size.width - 46 * scale_, 12 * scale_, size.width - 14 * scale_, 44 * scale_};
   Rect minBtn{size.width - 88 * scale_, 12 * scale_, size.width - 56 * scale_, 44 * scale_};
-  if (ui.button(9500, closeBtn, L"✕", BtnStyle::Text)) RequestClose();
-  if (ui.button(9501, minBtn, L"—", BtnStyle::Text)) ShowWindow(hwnd_, SW_MINIMIZE);
+  if (ui_.button(9500, closeBtn, L"✕", BtnStyle::Text)) RequestClose();
+  if (ui_.button(9501, minBtn, L"—", BtnStyle::Text)) ShowWindow(hwnd_, SW_MINIMIZE);
 
   // Scrollable content area.
   float viewTop = top + 8 * scale_;
   float viewH = size.height - viewTop - 8 * scale_;
-  ui.pushClip({0, viewTop, size.width, size.height});
-  ui.pushClip({contentX - 4, viewTop, size.width, size.height});
-  float h = DrawContent(ui, contentX, viewTop + 6 * scale_ - scroll_, contentW);
-  ui.popClip();
-  ui.popClip();
+  ui_.pushClip({0, viewTop, size.width, size.height});
+  ui_.pushClip({contentX - 4, viewTop, size.width, size.height});
+  float h = DrawContent(ui_, contentX, viewTop + 6 * scale_ - scroll_, contentW);
+  ui_.popClip();
+  ui_.popClip();
 
   float maxScroll = std::max(0.0f, h - viewH + 24 * scale_);
   if (scroll_ > maxScroll) scroll_ = maxScroll;
@@ -316,11 +316,11 @@ void App::Paint() {
     float thumbH = std::max(40 * scale_, trackH * (viewH / (h + 1)));
     float t = scroll_ / (maxScroll + 1);
     float ty = viewTop + (trackH - thumbH) * t;
-    ui.fill({size.width - 6 * scale_, ty, size.width - 2 * scale_, ty + thumbH}, 2,
+    ui_.fill({size.width - 6 * scale_, ty, size.width - 2 * scale_, ty + thumbH}, 2,
             pal_.outline, 0.6f);
   }
 
-  ui.end();
+  ui_.end();
   HRESULT hr = rt_->EndDraw();
   if (hr == D2DERR_RECREATE_TARGET) rt_.reset();
   EndPaint(hwnd_, &ps);

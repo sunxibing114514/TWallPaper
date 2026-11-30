@@ -13,7 +13,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\TWallPaper.Host.SingleInstance");
   if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     // Another Host owns the desktop; hand over to Settings instead of fighting for WorkerW.
-    tw::LOGI("second instance detected, exiting");
+    LOGI("second instance detected, exiting");
     CloseHandle(mutex);
     return 0;
   }

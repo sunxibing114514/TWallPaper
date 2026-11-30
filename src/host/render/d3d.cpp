@@ -356,7 +356,8 @@ bool D3dDevice::DrawQuad(ID3D11RenderTargetView* rtv, UINT outW, UINT outH,
   c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   c->VSSetShader(vs_.get(), nullptr, 0);
   c->PSSetShader(ps_.get(), nullptr, 0);
-  c->PSSetConstantBuffers(0, 1, cb_.get());
+  ID3D11Buffer* cbArr[1] = {cb_.get()};
+  c->PSSetConstantBuffers(0, 1, cbArr);
   ID3D11SamplerState* samp = p.tile ? sampWrap_.get() : sampClamp_.get();
   c->PSSetSamplers(0, 1, &samp);
   c->PSSetShaderResources(0, 1, &srv);

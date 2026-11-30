@@ -2,6 +2,8 @@
 #pragma once
 #include <windows.h>
 
+#include <cstddef>
+
 namespace tw {
 
 class UniqueHandle {
@@ -64,6 +66,10 @@ class ComPtr {
   T* get() const { return p_; }
   T* operator->() const { return p_; }
   explicit operator bool() const { return p_ != nullptr; }
+  bool operator==(std::nullptr_t) const { return p_ == nullptr; }
+  bool operator!=(std::nullptr_t) const { return p_ != nullptr; }
+  bool operator==(const ComPtr& o) const { return p_ == o.p_; }
+  bool operator!=(const ComPtr& o) const { return p_ != o.p_; }
 
   void reset() {
     if (p_) {

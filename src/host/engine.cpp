@@ -76,14 +76,6 @@ void Engine::ShowItem(const MediaItem& item, bool fade) {
   if (wake_) SetEvent(wake_);
 }
 
-void Engine::ShowCurrentOrNext() {
-  std::lock_guard<std::mutex> lk(stateMu_);
-  if (!hasItem_) dirty_ = true;
-  if (isVideo_ && player_) {
-    // Nothing to do: the loop will hit EOS/failure and ask for the next item.
-  }
-}
-
 void Engine::OnConfigChanged() {
   dirty_ = true;
   if (wake_) SetEvent(wake_);

@@ -30,7 +30,11 @@ add_library(tw_common STATIC
   src/common/ipc.cpp
   src/common/win_version.cpp
 )
-target_include_directories(tw_common PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(tw_common PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/common
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+)
 target_link_libraries(tw_common PUBLIC
   ole32 shell32 shlwapi propsys user32 advapi32
 )
