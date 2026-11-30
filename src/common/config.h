@@ -72,6 +72,9 @@ struct AppearanceCfg {
 struct StateCfg {
   std::string lastItemId;
   int rotationIndex = 0;
+  // 我们改动过的桌面壁纸原值（UTF-8 路径）。只有真的替换过壁纸才非空：
+  // 进程被强杀/崩溃后，下次启动据此把用户的壁纸还回去。
+  std::string savedWallpaper;
 };
 
 struct Config {

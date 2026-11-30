@@ -29,6 +29,7 @@ class App {
   LRESULT Handle(HWND, UINT, WPARAM, LPARAM);
 
   bool InitGraphics();
+  bool EnsureTarget(const RECT& rc);  // (re)create the D2D target after device loss / DPI change
   void Paint();
   void DrawRail(Ui& ui, float w, float h);
   float DrawContent(Ui& ui, float x, float y, float w);
@@ -65,6 +66,7 @@ class App {
   float contentH_ = 0;
   float scale_ = 1.0f;
   UINT dpi_ = 96;
+  int targetRetries_ = 0;  // consecutive D2DERR_RECREATE_TARGET hits (stop repaint storms)
   Input input_{};
   ULONGLONG lastInput_ = 0;
   bool animating_ = false;

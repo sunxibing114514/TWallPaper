@@ -95,6 +95,23 @@ int App::Run(HINSTANCE inst, int attachPid) {
   return 0;
 }
 
+bool App::EnsureTarget(const RECT& rc) {
+  if (rt_) return true;
+  if (!d2d_) return false;
+  const UINT w = (UINT)std::max<LONG>(1, rc.right - rc.left);
+  const UINT h = (UINT)std::max<LONG>(1, rc.bottom - rc.top);
+  if (FAILED(d2d_->CreateHwndRenderTarget(
+          D2D1::RenderTargetProperties(
+              D2D1_RENDER_TARGET_TYPE_DEFAULT,
+              D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE), (float)dpi_,
+              (float)dpi_),
+          D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(w, h)), rt_.put())))
+    return false;
+  rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  return true;
+}
+
 bool App::InitGraphics() {
   if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put()))) return false;
   if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
@@ -118,16 +135,8 @@ bool App::InitGraphics() {
 
   RECT rc{};
   GetClientRect(hwnd_, &rc);
-  if (FAILED(d2d_->CreateHwndRenderTarget(
-          D2D1::RenderTargetProperties(
-              D2D1_RENDER_TARGET_TYPE_DEFAULT,
-              D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE), (float)dpi_,
-              (float)dpi_),
-          D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(rc.right, rc.bottom)),
-          rt_.put())))
-    return false;
-  rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-  rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  if (!EnsureTarget(rc)) return false;
+  targetRetries_ = 0;
   scale_ = dpi_ / 96.0f;
 
   RebuildPalette();
@@ -271,6 +280,9 @@ void App::OnSnapshot(const Json& msg) {
   if (payload.Has("config")) {
     state_.cfg = Config::FromJson(payload["config"]);
     state_.cfg.Normalize();
+    // 还有没发出去的补丁时，快照里的旧值不能盖掉用户刚拖动的结果（否则滑块会“弹回”）。
+    if (pendingPatches_.IsArray() && pendingPatches_.Size() > 0)
+      ApplyLocalPatch(pendingPatches_);
     RebuildPalette();
   }
   if (state_.selectedFolder.empty() && !state_.cfg.folders.empty())
@@ -354,6 +366,10 @@ float App::DrawContent(Ui& ui, float x, float y, float w) {
 void App::Paint() {
   PAINTSTRUCT ps;
   BeginPaint(hwnd_, &ps);
+  RECT rc{};
+  GetClientRect(hwnd_, &rc);
+  // 显卡驱动重置 / 远程桌面切换会丢掉 D2D 目标：这里重建一次，避免窗口永久空白。
+  if (!rt_) EnsureTarget(rc);
   if (!rt_) {
     EndPaint(hwnd_, &ps);
     return;
@@ -364,8 +380,6 @@ void App::Paint() {
   last = now;
 
   rt_->BeginDraw();
-  RECT rc{};
-  GetClientRect(hwnd_, &rc);
   D2D1_SIZE_F size = rt_->GetSize();
   ui_.fill({0, 0, size.width, size.height}, 0, pal_.surface);
 
@@ -412,7 +426,15 @@ void App::Paint() {
 
   ui_.end();
   HRESULT hr = rt_->EndDraw();
-  if (hr == D2DERR_RECREATE_TARGET) rt_.reset();
+  if (hr == D2DERR_RECREATE_TARGET) {
+    rt_.reset();
+    // 重建后重画一次；连续失败则停手（不烧 CPU），等下一次尺寸/DPI 变化再试。
+    if (++targetRetries_ <= 5) {
+      if (EnsureTarget(rc)) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+  } else if (hr == S_OK) {
+    targetRetries_ = 0;
+  }
   EndPaint(hwnd_, &ps);
 
   input_.pressed = false;
@@ -629,7 +651,7 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       Paint();
       return 0;
     case WM_SIZE: {
-      if (rt_) rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
+      if (rt_ && FAILED(rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp))))) rt_.reset();
       KickAnimation();
       return 0;
     }
@@ -641,8 +663,11 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                    SWP_NOZORDER | SWP_NOACTIVATE);
       ReleaseThumbs();
       ui_.resetFormatCache();
+      // 只丢渲染目标（尺寸/DPI 都变了），工厂与文字格式按需重建，避免整条
+      // D2D/DWrite 栈重建时旧的设备相关资源还挂在老目标上。
       rt_.reset();
-      InitGraphics();
+      targetRetries_ = 0;
+      InvalidateRect(h, nullptr, FALSE);
       return 0;
     }
     case WM_MOUSEMOVE: {

@@ -222,8 +222,11 @@ bool WallMounter::BuildWindows(D3dDevice& d3d, const std::vector<MonitorInfo>& m
 
 bool WallMounter::MountRaised(D3dDevice& d3d, bool flip, bool dcomp, HWND parent, HWND insertAfter,
                               std::string* err) {
-  if (!BuildWindows(d3d, monitors_, true, dcomp /* nodir only for the DComp variant */, flip, dcomp,
-                    parent, insertAfter, err)) {
+  // Two mutually exclusive window flavours:
+  //  - DXGI swapchain (blt/flip): WS_EX_LAYERED, no redirection bitmap.
+  //  - DirectComposition: WS_EX_NOREDIRECTIONBITMAP and *not* layered (layered + DComp is invalid).
+  const bool layered = !dcomp;
+  if (!BuildWindows(d3d, monitors_, layered, dcomp, flip, dcomp, parent, insertAfter, err)) {
     return false;
   }
   parent_ = parent;
@@ -358,15 +361,7 @@ bool WallMounter::ApplyStaticFallback(const std::wstring& imageUtf16, std::strin
   return true;
 }
 
-void WallMounter::ApplySolidFallback(COLORREF rgb) {
-  ComPtr<IDesktopWallpaper> dw;
-  if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL,
-                                 IID_PPV_ARGS(dw.put())))) {
-    dw->SetWallpaper(nullptr, L"");
-    dw->SetBackgroundColor(RGB(GetRValue(rgb), GetGValue(rgb), GetBValue(rgb)));
-  }
-  std::lock_guard<std::mutex> lk(mu_);
-  level_ = MountLevel::Solid;
-}
+// 说明：这里**故意**没有“纯色壁纸”降级。把用户的桌面涂黑与系统故障无法区分，
+// 一旦被误触发就是“这台电脑坏了”的观感，所以宁可什么都不改。
 
 }  // namespace tw

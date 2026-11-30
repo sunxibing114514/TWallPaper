@@ -60,11 +60,16 @@ Json* ResolveChild(Json& node, const std::string& key) {
 
 std::string ReadAll(const std::wstring& path, bool* ok) {
   *ok = false;
+  constexpr long kMaxBytes = 8 * 1024 * 1024;  // 配置文件正常只有几十 KB
   FILE* f = nullptr;
   if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return {};
   fseek(f, 0, SEEK_END);
   long n = ftell(f);
   fseek(f, 0, SEEK_SET);
+  if (n > kMaxBytes) {  // 被替换成巨型文件时不要整个读进内存
+    fclose(f);
+    return {};
+  }
   std::string out;
   if (n > 0) {
     out.resize((size_t)n);
@@ -202,6 +207,7 @@ Json Config::ToJson() const {
   Json st = Json::MakeObject();
   st.Set("lastItemId", state.lastItemId);
   st.Set("rotationIndex", state.rotationIndex);
+  if (!state.savedWallpaper.empty()) st.Set("savedWallpaper", state.savedWallpaper);
   j.Set("state", st);
   return j;
 }
@@ -292,6 +298,7 @@ Config Config::FromJson(const Json& j) {
   if (st.IsObject()) {
     if (st.Has("lastItemId")) c.state.lastItemId = st["lastItemId"].AsString();
     if (st.Has("rotationIndex")) c.state.rotationIndex = st["rotationIndex"].AsInt();
+    if (st.Has("savedWallpaper")) c.state.savedWallpaper = st["savedWallpaper"].AsString();
   }
   c.Normalize();
   return c;

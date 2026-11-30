@@ -161,6 +161,12 @@ void IpcServer::WriterLoop(int id, std::shared_ptr<Session> session) {
     }
     if (!have) continue;
     if (session->dead || !session->pipe) return;
+    if (frame.size() > kIpcMaxFrame) {
+      // 超大帧（例如几万条媒体的 snapshot）只丢这一帧，不要连带断开整个会话，
+      // 否则设置界面会陷入“连接-失败-重连”的死循环。
+      LOGW("ipc frame too large (%zu bytes), skipped", frame.size());
+      continue;
+    }
     if (!IpcWriteFrame(session->pipe, frame)) {
       LOGW("ipc session %d: write failed, dropping", id);
       session->dead = true;

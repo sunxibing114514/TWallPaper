@@ -99,6 +99,8 @@ bool HostApp::Init() {
   std::string err;
   cfg_.Load(&err);
   if (!err.empty()) LOGW("config load: %s", err.c_str());
+  // 上一轮进程若是被强杀/崩溃，静态降级时替换的壁纸还留在系统里，先还回去。
+  RecoverWallpaperFromCrash();
 
   if (!d3d_.Create(&err)) {
     LOGE("d3d init failed: %s", err.c_str());
@@ -249,8 +251,31 @@ void HostApp::SaveUserWallpaperOnce() {
     savedWallpaper_ = current;
     CoTaskMemFree(current);
     haveSavedWallpaper_ = true;
+    // 先落盘，再改系统壁纸：这样即使随后被强杀，下次启动也能还回去。
+    const std::string utf8 = WideToUtf8(savedWallpaper_);
+    cfg_.Mutate(
+        [](Config& c, void* p) { c.state.savedWallpaper = *static_cast<std::string*>(p); },
+        (void*)&utf8);
+    std::string serr;
+    if (!cfg_.Save(&serr)) LOGW("persist saved wallpaper failed: %s", serr.c_str());
     LOGI("saved the desktop wallpaper for restore on exit");
   }
+}
+
+// 只在“上次异常退出”这一情形下调用：config 里还留着原壁纸路径。
+void HostApp::RecoverWallpaperFromCrash() {
+  const Config snap = cfg_.GetSnapshot();
+  if (snap.state.savedWallpaper.empty()) return;
+  ComPtr<IDesktopWallpaper> dw;
+  if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL,
+                                 IID_PPV_ARGS(dw.put())))) {
+    const std::wstring path = Utf8ToWide(snap.state.savedWallpaper);
+    if (SUCCEEDED(dw->SetWallpaper(nullptr, path.c_str())))
+      LOGI("restored the wallpaper left over by an unclean shutdown");
+  }
+  cfg_.Mutate([](Config& c, void*) { c.state.savedWallpaper.clear(); }, nullptr);
+  std::string serr;
+  cfg_.Save(&serr);
 }
 
 void HostApp::RestoreUserWallpaper() {
@@ -265,6 +290,9 @@ void HostApp::RestoreUserWallpaper() {
     LOGI("restored the user's wallpaper");
   }
   haveSavedWallpaper_ = false;
+  cfg_.Mutate([](Config& c, void*) { c.state.savedWallpaper.clear(); }, nullptr);
+  std::string serr;
+  cfg_.Save(&serr);
 }
 
 void HostApp::RemountDesktop() {

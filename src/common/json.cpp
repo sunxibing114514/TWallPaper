@@ -55,8 +55,13 @@ void AppendCodePoint(std::string& out, unsigned cp) {
 }
 
 struct Parser {
+  // 递归下降解析的嵌套上限：超过即报错，避免恶意/损坏的 JSON（config.json、
+  // 剪贴板导入、IPC 帧）把栈打穿导致进程崩溃。
+  static constexpr int kMaxDepth = 64;
+
   std::string_view t;
   size_t i = 0;
+  int depth = 0;
   std::string err;
 
   void Ws() {
@@ -155,6 +160,13 @@ struct Parser {
     return true;
   }
   bool Value(Json& out) {
+    if (depth >= kMaxDepth) return Fail("nesting too deep");
+    ++depth;
+    const bool ok = ValueInner(out);
+    --depth;
+    return ok;
+  }
+  bool ValueInner(Json& out) {
     Ws();
     if (i >= t.size()) return Fail("unexpected end");
     char c = t[i];

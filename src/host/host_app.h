@@ -62,6 +62,7 @@ class HostApp {
   void ImportFiles(const std::string& folderId, const std::vector<std::string>& utf8Files,
                    const std::string& mode, const std::string& conflict);
   void SaveUserWallpaperOnce();
+  void RecoverWallpaperFromCrash();
   void RestoreUserWallpaper();
 
   HINSTANCE inst_ = nullptr;

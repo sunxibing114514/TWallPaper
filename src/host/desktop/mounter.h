@@ -97,7 +97,6 @@ class WallMounter {
   // Present keeps failing: drop to the next level on the following Mount().
   void Escalate();
   bool ApplyStaticFallback(const std::wstring& imageUtf16, std::string* err);
-  void ApplySolidFallback(COLORREF rgb);
   size_t windowCount() const {
     std::lock_guard<std::mutex> lk(mu_);
     return windows_.size();
