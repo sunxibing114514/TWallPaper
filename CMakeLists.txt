@@ -61,7 +61,7 @@ add_executable(TWallPaper.Host WIN32 ${HOST_SOURCES} resources/app.rc)
 target_link_libraries(TWallPaper.Host PRIVATE tw_common
   d3d11 dxgi dxguid d2d1 dwrite dcomp
   mfplat mfreadwrite mfuuid mf
-  wincodec windowscodecs
+  windowscodecs
   comctl32 gdi32 wtsapi32 psapi shcore ntdll
 )
 set_target_properties(TWallPaper.Host PROPERTIES OUTPUT_NAME "TWallPaper.Host")

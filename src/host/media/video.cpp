@@ -142,8 +142,8 @@ class AudioFeeder {
       if (err) *err = "audio reader open failed";
       return false;
     }
-    reader_->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-    if (FAILED(reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE))) {
+    reader_->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(reader_->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE))) {
       if (err) *err = "no audio stream";
       return false;
     }
@@ -290,8 +290,8 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
     Close();
     return false;
   }
-  reader_->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-  if (FAILED(reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) {
+  reader_->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+  if (FAILED(reader_->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) {
     if (err) *err = "没有视频流";
     Close();
     return false;

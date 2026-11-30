@@ -72,8 +72,8 @@ bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& 
   attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
   ComPtr<IMFSourceReader> reader;
   if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attrs.get(), reader.put()))) return false;
-  reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
-  reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+  reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+  reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
   ComPtr<IMFMediaType> mt;
   MFCreateMediaType(mt.put());
   mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
