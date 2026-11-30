@@ -250,6 +250,7 @@ bool Ui::toggle(int id, Rect r, bool& value) {
 }
 
 bool Ui::slider(int id, Rect r, float& value, float minV, float maxV, const std::wstring& suffix) {
+  (void)suffix;  // reserved for unit labels; numbers are drawn by the page
   focusOrder_.push_back(id);
   Rect track{r.l, (r.t + r.b) * 0.5f - 2, r.r, (r.t + r.b) * 0.5f + 2};
   bool changed = false;

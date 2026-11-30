@@ -78,7 +78,7 @@ bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& 
   MFCreateMediaType(mt.put());
   mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
   mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-  if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, mt.get())))
+  if (FAILED(reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, mt.get())))
     return false;
 
   // Skip into the clip a bit so we do not get a black lead-in frame.
@@ -93,7 +93,7 @@ bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& 
     DWORD idx = 0, flags = 0;
     LONGLONG ts = 0;
     ComPtr<IMFSample> sample;
-    if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &ts,
+    if (FAILED(reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &ts,
                                   sample.put())))
       return false;
     if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
@@ -106,7 +106,7 @@ bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& 
     if (FAILED(buf->QueryInterface(IID_PPV_ARGS(b2d.put()))) || FAILED(b2d->Lock2D(&data, &pitch)))
       return false;
     ComPtr<IMFMediaType> cur;
-    reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, cur.put());
+    reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, cur.put());
     UINT32 fw = 0, fh = 0;
     MFGetAttributeSize(cur.get(), MF_MT_FRAME_SIZE, &fw, &fh);
     if (!fw || !fh) {

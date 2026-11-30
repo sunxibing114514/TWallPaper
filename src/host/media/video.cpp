@@ -151,7 +151,7 @@ class AudioFeeder {
     MFCreateMediaType(mt.put());
     mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
     mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-    if (FAILED(reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, mt.get()))) {
+    if (FAILED(reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, mt.get()))) {
       if (err) *err = "audio format unsupported";
       return false;
     }
@@ -160,7 +160,7 @@ class AudioFeeder {
     if (FAILED(sink_->GetStreamSinkByIndex(0, streamSink_.put()))) return false;
 
     ComPtr<IMFMediaType> actual;
-    if (FAILED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, actual.put())))
+    if (FAILED(reader_->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, actual.put())))
       return false;
     ComPtr<IMFMediaTypeHandler> handler;
     if (FAILED(streamSink_->GetMediaTypeHandler(handler.put()))) return false;
@@ -223,7 +223,7 @@ class AudioFeeder {
       DWORD idx = 0, flags = 0;
       LONGLONG ts = 0;
       ComPtr<IMFSample> sample;
-      HRESULT hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &idx, &flags, &ts,
+      HRESULT hr = reader_->ReadSample((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &idx, &flags, &ts,
                                        sample.put());
       if (FAILED(hr)) break;
       if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
@@ -303,11 +303,11 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
   MFCreateMediaType(outType.put());
   outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
   outType->SetGUID(MF_MT_SUBTYPE, hwAllowed && d3d.mfManager() ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
-  hr = reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
+  hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
   if (FAILED(hr) && wantFmt == DXGI_FORMAT_NV12) {
     LOGW("NV12 output unavailable, falling back to RGB32");
     outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-    hr = reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
+    hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
   }
   if (FAILED(hr)) {
     if (err) *err = "视频格式不支持";
@@ -317,7 +317,7 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
 
   // Protected-content rejection (layer 1: type level).
   ComPtr<IMFMediaType> cur;
-  if (SUCCEEDED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, cur.put())) && cur) {
+  if (SUCCEEDED(reader_->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, cur.put())) && cur) {
     GUID major{};
     cur->GetGUID(MF_MT_MAJOR_TYPE, &major);
     if (major == MFMediaType_Protected) {

@@ -263,7 +263,7 @@ float App::DrawContent(Ui& ui, float x, float y, float w) {
 
 void App::Paint() {
   PAINTSTRUCT ps;
-  HDC dc = BeginPaint(hwnd_, &ps);
+  BeginPaint(hwnd_, &ps);
   if (!rt_) {
     EndPaint(hwnd_, &ps);
     return;
@@ -472,18 +472,18 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_IPC: {
       if (wp == 1) {
         auto* text = reinterpret_cast<std::string*>(lp);
-        Json msg;
-        if (text && IpcParse(*text, msg)) {
-          const std::string type = msg["type"].AsString();
+        Json jmsg;
+        if (text && IpcParse(*text, jmsg)) {
+          const std::string type = jmsg["type"].AsString();
           if (type == "snapshot") {
-            OnSnapshot(msg);
+            OnSnapshot(jmsg);
             KickAnimation();
           } else if (type == "welcome") {
-            state_.welcome = msg["payload"];
+            state_.welcome = jmsg["payload"];
           } else if (type == "event") {
-            OnEvent(msg);
+            OnEvent(jmsg);
           } else if (type == "ack") {
-            if (!msg["payload"]["ok"].AsBool(true)) {
+            if (!jmsg["payload"]["ok"].AsBool(true)) {
               Toast(L"操作失败");
             }
           }
