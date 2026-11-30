@@ -86,7 +86,7 @@ bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& 
   PropVariantInit(&v);
   v.vt = VT_I8;
   v.hVal.QuadPart = 2000000;  // 200ms, in 100ns units
-  reader->SetCurrentPosition(GUID_NULL, &v);
+  reader->SetCurrentPosition(GUID_NULL, v);
   PropVariantClear(&v);
 
   for (int i = 0; i < 8; ++i) {

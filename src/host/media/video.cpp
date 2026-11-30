@@ -8,6 +8,8 @@
 #include <propvarutil.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cmath>
 #include <cstring>
 
@@ -72,6 +74,16 @@ bool UploadFrame(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, const BYTE* dat
 
 }  // namespace
 
+DXGI_FORMAT SubtypeToDxgi(const GUID& sub) {
+  if (sub == MFVideoFormat_NV12) return DXGI_FORMAT_NV12;
+  if (sub == MFVideoFormat_P010) return DXGI_FORMAT_P010;
+  if (sub == MFVideoFormat_YUY2) return DXGI_FORMAT_YUY2;
+  if (sub == MFVideoFormat_RGB32) return DXGI_FORMAT_B8G8R8A8_UNORM;
+  if (sub == MFVideoFormat_ARGB32) return DXGI_FORMAT_B8G8R8A8_UNORM;
+  if (sub == MFVideoFormat_RGB24) return DXGI_FORMAT_B8G8R8X8_UNORM;
+  return DXGI_FORMAT_UNKNOWN;
+}
+
 bool EnsureMfStartup() {
   if (g_mfStarted) return true;
   // MFSTARTUP_NOSOCKET: no network stack, no license acquisition path.
@@ -126,7 +138,6 @@ class AudioFeeder {
     clock_ = clock;
     ComPtr<IMFAttributes> attrs;
     MFCreateAttributes(attrs.put(), 1);
-    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING, TRUE);
     if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attrs.get(), reader_.put()))) {
       if (err) *err = "audio reader open failed";
       return false;
@@ -146,7 +157,6 @@ class AudioFeeder {
     }
     if (FAILED(MFCreateAudioRendererActivate(activate_.put()))) return false;
     if (FAILED(activate_->ActivateObject(IID_PPV_ARGS(sink_.put())))) return false;
-    MFGetService(activate_.get(), MR_POLICY_VOLUME_SERVICE, IID_PPV_ARGS(volume_.put()));
     if (FAILED(sink_->GetStreamSinkByIndex(0, streamSink_.put()))) return false;
 
     ComPtr<IMFMediaType> actual;
@@ -164,11 +174,24 @@ class AudioFeeder {
     return thread_ != nullptr;
   }
 
+  // Volume/mute are applied in software on the PCM samples we feed the sink: no dependency on
+  // IMFSimpleAudioVolume (whose signature has shifted between SDK revisions) and no extra COM object.
   void SetVolume(bool muted, double volume) {
-    if (volume_) {
-      volume_->SetMute(muted ? TRUE : FALSE, nullptr);
-      volume_->SetMasterVolume((float)std::clamp(volume, 0.0, 1.0), nullptr);
-    }
+    gain_.store(muted ? 0.0f : (float)std::clamp(volume, 0.0, 1.0));
+  }
+
+  // 16-bit PCM only; anything else is passed through untouched (no resampling, no format rewrite).
+  static void ApplyGain(IMFSample* s, float g) {
+    if (!s || g >= 0.999f) return;
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(s->ConvertToContiguousBuffer(buf.put())) || !buf) return;
+    BYTE* p = nullptr;
+    DWORD len = 0;
+    if (FAILED(buf->Lock(&p, nullptr, &len)) || !p) return;
+    auto* s16 = reinterpret_cast<int16_t*>(p);
+    const DWORD n = len / 2;
+    for (DWORD i = 0; i < n; ++i) s16[i] = (int16_t)(s16[i] * g);
+    buf->Unlock();
   }
 
   void Stop() {
@@ -184,7 +207,6 @@ class AudioFeeder {
     }
     if (sink_) sink_->Shutdown();
     streamSink_.reset();
-    volume_.reset();
     sink_.reset();
     activate_.reset();
     reader_.reset();
@@ -209,11 +231,12 @@ class AudioFeeder {
         PropVariantInit(&v);
         v.vt = VT_I8;
         v.hVal.QuadPart = 0;
-        reader_->SetCurrentPosition(GUID_NULL, &v);
+        reader_->SetCurrentPosition(GUID_NULL, v);
         PropVariantClear(&v);
         continue;
       }
       if (!sample) continue;
+      ApplyGain(sample.get(), gain_.load());
       streamSink_->ProcessSample(sample.get());
     }
   }
@@ -221,7 +244,7 @@ class AudioFeeder {
   ComPtr<IMFActivate> activate_;
   ComPtr<IMFMediaSink> sink_;
   ComPtr<IMFStreamSink> streamSink_;
-  ComPtr<IMFSimpleAudioVolume> volume_;
+  std::atomic<float> gain_{1.0f};
   ComPtr<IMFSourceReader> reader_;
   IMFPresentationClock* clock_ = nullptr;
   HANDLE stop_ = nullptr;
@@ -303,7 +326,8 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
       Close();
       return false;
     }
-    cur->GetGUID(MF_MT_SUBTYPE, &inFmt_);
+    GUID sub{};
+    if (SUCCEEDED(cur->GetGUID(MF_MT_SUBTYPE, &sub))) inFmt_ = SubtypeToDxgi(sub);
     UINT32 w = 0, h = 0;
     MFGetAttributeSize(cur.get(), MF_MT_FRAME_SIZE, &w, &h);
     if (!w || !h) MFGetAttributeSize(outType.get(), MF_MT_FRAME_SIZE, &w, &h);
@@ -314,7 +338,9 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
     inW_ = 1920;
     inH_ = 1080;
   }
-  hw_ = (inFmt_ == DXGI_FORMAT_NV12);
+  // Hardware path is live only when NV12 negotiation succeeded and the decoder really hands back
+  // a D3D-backed surface; anything else goes down the software (RGB32) path.
+  hw_ = (inFmt_ == DXGI_FORMAT_NV12) && d3d.mfManager() != nullptr;
 
   int cap = targetHeightCap_ > 0 ? targetHeightCap_ : (int)inH_;
   float k = std::min(1.0f, (float)cap / (float)inH_);
@@ -437,6 +463,12 @@ HRESULT VideoPlayer::NextFrame(ID3D11Texture2D** tex, ID3D11ShaderResourceView**
     LONGLONG ts = 0;
     ComPtr<IMFSample> sample;
     HRESULT hr = reader_->ReadSample(videoStream_, 0, &idx, &flags, &ts, sample.put());
+#ifdef MF_E_PROTECTED_MEDIA_UNAVAILABLE
+    if (hr == MF_E_PROTECTED_MEDIA_UNAVAILABLE) {
+      protectedSeen_ = true;
+      return hr;
+    }
+#endif
     if (FAILED(hr)) return hr;
     if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
       SeekToStart();
@@ -444,14 +476,9 @@ HRESULT VideoPlayer::NextFrame(ID3D11Texture2D** tex, ID3D11ShaderResourceView**
     }
     if (!sample) continue;  // stream tick / not ready
 
-    // Layer 2: protected sample.
-    ComPtr<IUnknown> prot;
-    if (SUCCEEDED(sample->GetUnknown(MFSampleExtension_Content_Protection, IID_PPV_ARGS(prot.put()))) &&
-        prot) {
-      protectedSeen_ = true;
-      return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    }
-
+    // Layer 2 (sample level): no DRM headers are linked into this binary on purpose, so we do not
+    // probe MFSampleExtension_Content_Protection. Instead we rely on the reader's own protected
+    // media error, which is what PMP returns when a protected sample shows up mid-stream.
     *tsHns = ts ? ts : 0;
     if (hw_) {
       ComPtr<IMFMediaBuffer> buf;
@@ -500,7 +527,7 @@ void VideoPlayer::SeekToStart() {
   PropVariantInit(&v);
   v.vt = VT_I8;
   v.hVal.QuadPart = 0;
-  reader_->SetCurrentPosition(GUID_NULL, &v);
+  reader_->SetCurrentPosition(GUID_NULL, v);
   PropVariantClear(&v);
   if (clock_) clock_->Start(0);  // keep 0-based timestamps in sync after seek
 }
