@@ -43,9 +43,22 @@ bool EnsureDir(const std::wstring& path) {
 }
 
 std::wstring ExePath() {
-  wchar_t buf[MAX_PATH * 2];
-  DWORD n = GetModuleFileNameW(nullptr, buf, _countof(buf));
-  return std::wstring(buf, n);
+  // GetModuleFileNameW 在缓冲区不足时返回 nSize（截断且不报错），所以按返回值判断并扩容，
+  // 否则超长路径下会拿到半截路径，进而把日志/设置进程路径算错。
+  std::wstring buf(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size());
+    if (n == 0) return L"";
+    if ((size_t)n < buf.size()) {
+      buf.resize(n);
+      return buf;
+    }
+    if (buf.size() >= 32768) {  // Win32 路径上限
+      buf.resize(n);
+      return buf;
+    }
+    buf.resize(buf.size() * 2);
+  }
 }
 
 }  // namespace tw

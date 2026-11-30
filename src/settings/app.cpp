@@ -470,6 +470,12 @@ ID2D1Bitmap* App::Thumb(const std::wstring& path) {
     thumbs_[path] = nullptr;
     return nullptr;
   }
+  UINT iw = 0, ih = 0;
+  frame->GetSize(&iw, &ih);
+  if (!PixelsWithinLimit(iw, ih)) {  // 超大/损坏图片不解码，避免吃光内存
+    thumbs_[path] = nullptr;
+    return nullptr;
+  }
   ComPtr<IWICFormatConverter> conv;
   if (FAILED(wic_->CreateFormatConverter(conv.put())) ||
       FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,

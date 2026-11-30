@@ -8,6 +8,13 @@
 
 namespace tw {
 
+// 解码上限：一张图片头里可以写 100000x100000，解码出来是 40 GB BGRA——WIC 会照单全收。
+// 8K 壁纸 = 33 MPix，这里给到 64 MPix（约 256 MB 峰值），超过就当成损坏文件拒绝。
+constexpr uint64_t kMaxDecodedPixels = 64ull * 1024ull * 1024ull;
+inline bool PixelsWithinLimit(UINT w, UINT h) {
+  return w != 0 && h != 0 && (uint64_t)w * (uint64_t)h <= kMaxDecodedPixels;
+}
+
 std::wstring Widen(std::string_view s);
 std::string Narrow(std::wstring_view s);
 std::string ToLowerAscii(std::string s);

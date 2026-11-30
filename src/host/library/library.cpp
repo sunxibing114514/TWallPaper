@@ -396,6 +396,12 @@ void Library::GenerateThumb(const MediaItem& it) {
                                                  WICDecodeMetadataCacheOnDemand, dec.put()))) {
       ComPtr<IWICBitmapFrameDecode> frame;
       if (SUCCEEDED(dec->GetFrame(0, frame.put()))) {
+        UINT sw = 0, sh = 0;
+        frame->GetSize(&sw, &sh);
+        if (!PixelsWithinLimit(sw, sh)) {
+          LOGW("thumb: refusing oversized image %ls (%ux%u)", it.path.c_str(), sw, sh);
+          return;
+        }
         ComPtr<IWICFormatConverter> conv;
         if (SUCCEEDED(wic->CreateFormatConverter(conv.put())) &&
             SUCCEEDED(conv->Initialize(frame.get(), GUID_WICPixelFormat24bppBGR,
@@ -476,6 +482,9 @@ std::string Library::DominantColor(const std::wstring& imagePath) {
     return "#6750A4";
   ComPtr<IWICBitmapFrameDecode> frame;
   if (FAILED(dec->GetFrame(0, frame.put()))) return "#6750A4";
+  UINT dw = 0, dh = 0;
+  frame->GetSize(&dw, &dh);
+  if (!PixelsWithinLimit(dw, dh)) return "#6750A4";  // 解码炸弹：直接放弃取色
   ComPtr<IWICFormatConverter> conv;
   if (FAILED(wic->CreateFormatConverter(conv.put())) ||
       FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,

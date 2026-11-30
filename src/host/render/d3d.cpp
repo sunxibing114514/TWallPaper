@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/log.h"
+#include "common/util.h"
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -236,6 +237,12 @@ bool D3dDevice::LoadImage(const std::wstring& path, Texture2DRes& out, std::stri
   frame->GetSize(&w, &h);
   if (w == 0 || h == 0) {
     if (err) *err = "zero sized image";
+    return false;
+  }
+  if (!PixelsWithinLimit(w, h)) {
+    // 解码炸弹：头部声明 10 万级边长时，WIC 会真的分配出几十 GB。直接拒绝。
+    if (err) *err = Format("image too large (%ux%u)", w, h);
+    LOGW("refusing oversized image %ls (%ux%u)", path.c_str(), w, h);
     return false;
   }
   ComPtr<IWICFormatConverter> conv;

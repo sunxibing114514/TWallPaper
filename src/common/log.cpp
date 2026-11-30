@@ -17,6 +17,10 @@ FILE* g_file = nullptr;
 std::wstring g_path;
 std::deque<std::string> g_tail;
 constexpr size_t kTailMax = 300;
+// 单个日志文件的硬上限。正常运行一天也就几百 KB；一旦某个循环开始刷屏，
+// 没有这个上限就会把用户系统盘写满——那才是真正的“把电脑搞坏”。
+constexpr long long kMaxLogBytes = 16ll * 1024 * 1024;
+long long g_bytes = 0;
 
 std::string Stamp() {
   SYSTEMTIME st;
@@ -33,9 +37,18 @@ void Emit(int level, const std::string& text) {
     g_tail.push_back(line);
     while (g_tail.size() > kTailMax) g_tail.pop_front();
     if (g_file) {
-      fputs(line.c_str(), g_file);
-      fputc('\n', g_file);
-      fflush(g_file);  // logs must survive a crash
+      const long long need = (long long)line.size() + 1;
+      if (g_bytes + need > kMaxLogBytes) {
+        fputs("[log size limit reached - file logging disabled for this session]\n", g_file);
+        fclose(g_file);
+        g_file = nullptr;
+        g_tail.push_back("[log size limit reached - file logging disabled]");
+      } else {
+        fputs(line.c_str(), g_file);
+        fputc('\n', g_file);
+        fflush(g_file);  // logs must survive a crash
+        g_bytes += need;
+      }
     }
   }
   if (IsDebuggerPresent()) {
@@ -68,6 +81,11 @@ void LogInit(const wchar_t* appTag) {
   g_path = LogsDir() + L"\\" + std::wstring(appTag) + L"-" + FormatW(L"%04d%02d%02d", st.wYear,
                                                                      st.wMonth, st.wDay) + L".log";
   _wfopen_s(&g_file, g_path.c_str(), L"ab");
+  if (g_file) {
+    _fseeki64(g_file, 0, SEEK_END);
+    g_bytes = _ftelli64(g_file);
+    if (g_bytes < 0) g_bytes = 0;
+  }
   LogMsg(kLogInfo, "---- session start (pid=%lu) ----", GetCurrentProcessId());
 }
 

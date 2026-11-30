@@ -1,4 +1,7 @@
+#include <shellapi.h>
 #include <windows.h>
+
+#include <cwchar>
 
 #include "common/log.h"
 #include "common/paths.h"
@@ -6,9 +9,26 @@
 #include "common/win_version.h"
 #include "host_app.h"
 
+namespace {
+
+// 自启路径（Run 键带 --autostart）与用户双击的区分：前者在系统不受支持时静默退出，
+// 不会每次开机都弹一个没人看的错误框。
+bool LaunchedFromAutostart() {
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  if (!argv) return false;
+  bool autostart = false;
+  for (int i = 1; i < argc; ++i)
+    if (_wcsicmp(argv[i], L"--autostart") == 0) autostart = true;
+  LocalFree(argv);
+  return autostart;
+}
+
+}  // namespace
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   tw::LogInit(L"host");
-  if (!tw::EnsureOsSupported()) {
+  if (!tw::EnsureOsSupported(LaunchedFromAutostart())) {
     tw::LogShutdown();
     return 1;
   }

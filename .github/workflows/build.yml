@@ -146,7 +146,7 @@ jobs:
           - 受保护内容（DRM）直接拒绝，不进入 Media Foundation 的软件保护（PMP）管线。
           - 配置写入 %AppData%\TWallPaper\config.json（原子写入 + .bak 备份）。
 
-          **尚未在真机验证**：Win10 19041/19045 的挂载实测、性能指标表，详见 docs/STAGES.md。
+          **尚未在真机验证**：Win10 19041/19045 的挂载实测与性能指标，均未做真机验证，请以实际表现为准。
           "@
           if ($env:INPUT_NOTES -ne "" -and $null -ne $env:INPUT_NOTES) {
             $notes = $env:INPUT_NOTES
