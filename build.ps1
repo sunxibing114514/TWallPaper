@@ -18,7 +18,8 @@ if ($Clean -and (Test-Path "$root\build")) {
 }
 
 Write-Host "== configure ==" -ForegroundColor Cyan
-cmake -S $root -B "$root\build" -G "Visual Studio 17 2022" -A x64
+# 不指定 -G：让 CMake 选本机已装的 Visual Studio（2022 / 2026 都可以）。
+cmake -S $root -B "$root\build" -A x64
 
 Write-Host "== build ($Config) ==" -ForegroundColor Cyan
 cmake --build "$root\build" --config $Config --parallel
