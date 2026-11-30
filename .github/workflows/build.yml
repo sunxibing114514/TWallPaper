@@ -5,6 +5,15 @@ on:
     branches: [ main ]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Pack the build into a GitHub Release with this tag (e.g. v1.0.0). Empty = build only."
+        required: false
+        default: ""
+      release_notes:
+        description: "Release notes (Markdown). Empty = generated notes."
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -98,3 +107,58 @@ jobs:
           git commit -q -m "ci log $env:GITHUB_RUN_ID"
           git push --force "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git" ci-log:ci-log
           Pop-Location
+
+
+  # Package the freshly built binaries into a GitHub Release. Only runs when the workflow is
+  # dispatched with a tag, so ordinary pushes stay build-only.
+  release:
+    needs: msvc
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: TWallPaper-Release-x64
+          path: dist
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          Get-ChildItem dist | Select-Object Name, Length
+          $zip = "TWallPaper-$tag-win-x64.zip"
+          Compress-Archive -Path (Join-Path "dist" "*") -DestinationPath $zip -Force
+          Get-Item $zip | Select-Object Name, Length
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.event.inputs.release_tag }}"
+          $zip = "TWallPaper-$tag-win-x64.zip"
+          $notes = @'
+          TWallPaper $tag — Windows 10 (2004 / build 19041 及以上) 与 Windows 11 动态壁纸。
+
+          **包含**：TWallPaper.Host.exe（渲染进程）、TWallPaper.Settings.exe（设置面板）。
+          静态链接 CRT，解压到任意目录后先运行 Host，再运行 Settings。
+
+          **说明**
+          - 不复制、不转码媒体文件，只保存文件夹路径引用。
+          - WorkerW 注入为运行时拓扑检测（Classic / Raised），失败会自动降级为静态壁纸并在托盘提示。
+          - 受保护内容（DRM）一律拒绝播放，不会进入 Media Foundation 的软件保护路径。
+
+          **未在真机验证的部分**：Win10 19041/19045 的挂载实测、性能指标表仍待实测，详见仓库 docs/STAGES.md。
+          '@
+          if ("${{ github.event.inputs.release_notes }}" -ne "") {
+            $notes = "${{ github.event.inputs.release_notes }}"
+          }
+          $existing = gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $zip --title "TWallPaper $tag" --notes $notes
+          } else {
+            gh release upload $tag $zip --clobber
+            gh release edit $tag --notes $notes
+          }
