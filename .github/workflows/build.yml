@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [ main ]
+    tags: [ "v*" ]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -109,12 +110,16 @@ jobs:
           Pop-Location
 
 
-  # Package the freshly built binaries into a GitHub Release. Only runs when the workflow is
-  # dispatched with a tag, so ordinary pushes stay build-only.
+  # Package the freshly built binaries into a GitHub Release. Runs for a v* tag push, or when the
+  # workflow is dispatched with a tag; ordinary pushes to main stay build-only.
   release:
     needs: msvc
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != ''
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '') ||
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.inputs.release_tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
 
@@ -126,7 +131,7 @@ jobs:
       - name: Package
         shell: pwsh
         run: |
-          $tag = "${{ github.event.inputs.release_tag }}"
+          $tag = $env:TAG
           Get-ChildItem dist | Select-Object Name, Length
           $zip = "TWallPaper-$tag-win-x64.zip"
           Compress-Archive -Path (Join-Path "dist" "*") -DestinationPath $zip -Force
@@ -136,8 +141,9 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_NOTES: ${{ github.event.inputs.release_notes }}
         run: |
-          $tag = "${{ github.event.inputs.release_tag }}"
+          $tag = $env:TAG
           $zip = "TWallPaper-$tag-win-x64.zip"
           $notes = @'
           TWallPaper $tag — Windows 10 (2004 / build 19041 及以上) 与 Windows 11 动态壁纸。
@@ -152,8 +158,8 @@ jobs:
 
           **未在真机验证的部分**：Win10 19041/19045 的挂载实测、性能指标表仍待实测，详见仓库 docs/STAGES.md。
           '@
-          if ("${{ github.event.inputs.release_notes }}" -ne "") {
-            $notes = "${{ github.event.inputs.release_notes }}"
+          if ($env:INPUT_NOTES -ne "" -and $null -ne $env:INPUT_NOTES) {
+            $notes = $env:INPUT_NOTES
           }
           $existing = gh release view $tag 2>$null
           if ($LASTEXITCODE -ne 0) {
