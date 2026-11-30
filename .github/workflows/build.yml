@@ -145,19 +145,21 @@ jobs:
         run: |
           $tag = $env:TAG
           $zip = "TWallPaper-$tag-win-x64.zip"
-          $notes = @'
-          TWallPaper $tag — Windows 10 (2004 / build 19041 及以上) 与 Windows 11 动态壁纸。
+          $notes = @"
+          TWallPaper $tag — Windows 10（2004 / build 19041 及以上）与 Windows 11 动态壁纸。
 
-          **包含**：TWallPaper.Host.exe（渲染进程）、TWallPaper.Settings.exe（设置面板）。
-          静态链接 CRT，解压到任意目录后先运行 Host，再运行 Settings。
+          **包含**：TWallPaper.Host.exe（渲染进程：WorkerW 注入 + Media Foundation 播放）、TWallPaper.Settings.exe（MD3 设置面板）、tw_tests.exe（自检）。
+          静态链接 CRT，不需要安装运行库；解压到任意目录，先运行 Host，再运行 Settings。
 
-          **说明**
-          - 不复制、不转码媒体文件，只保存文件夹路径引用。
-          - WorkerW 注入为运行时拓扑检测（Classic / Raised），失败会自动降级为静态壁纸并在托盘提示。
-          - 受保护内容（DRM）一律拒绝播放，不会进入 Media Foundation 的软件保护路径。
+          **行为说明**
+          - 只保存文件夹路径引用，不复制、不转码媒体文件。
+          - 运行时拓扑检测（Classic / Raised）；注入失败时降级为静态壁纸，绝不把桌面涂黑。
+          - 改动过你的系统壁纸时会记下来，退出、注销或下次启动时还原。
+          - 受保护内容（DRM）直接拒绝，不进入 Media Foundation 的软件保护（PMP）管线。
+          - 配置写入 %AppData%\TWallPaper\config.json（原子写入 + .bak 备份）。
 
-          **未在真机验证的部分**：Win10 19041/19045 的挂载实测、性能指标表仍待实测，详见仓库 docs/STAGES.md。
-          '@
+          **尚未在真机验证**：Win10 19041/19045 的挂载实测、性能指标表，详见 docs/STAGES.md。
+          "@
           if ($env:INPUT_NOTES -ne "" -and $null -ne $env:INPUT_NOTES) {
             $notes = $env:INPUT_NOTES
           }
