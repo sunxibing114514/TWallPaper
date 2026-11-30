@@ -18,7 +18,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     // settings" instead of silently doing nothing.
     LOGI("second instance detected, opening settings");
     CloseHandle(mutex);
-    const std::wstring exe = JoinPath(DirOf(tw::ExePath()), L"TWallPaper.Settings.exe");
+    const std::wstring exe = tw::JoinPath(tw::DirOf(tw::ExePath()), L"TWallPaper.Settings.exe");
     if (tw::FileExists(exe)) {
       std::wstring cmd = L"\"" + exe + L"\"";
       STARTUPINFOW si{};
