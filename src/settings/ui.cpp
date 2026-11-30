@@ -1,0 +1,401 @@
+#include "ui.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace tw {
+namespace {
+D2D1_ROUNDED_RECT RR(Rect r, float radius) {
+  float m = std::min(radius, std::min(r.w(), r.h()) * 0.5f);
+  return D2D1::RoundedRect(D2D1::RectF(r.l, r.t, r.r, r.b), m, m);
+}
+}  // namespace
+
+bool Ui::init(ID2D1Factory* d2d, IDWriteFactory* dw, const std::wstring& fontFamily) {
+  d2d_ = d2d;
+  dw_ = dw;
+  font_ = fontFamily;
+  if (FAILED(dw_->CreateTextFormat(font_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                   DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f,
+                                   L"zh-CN", &baseFmt_)))
+    return false;
+  return true;
+}
+
+void Ui::begin(ID2D1HwndRenderTarget* rt, const Palette& pal, Input in, float dt, float scale) {
+  rt_ = rt;
+  pal_ = pal;
+  in_ = in;
+  dt_ = dt > 0 ? std::min(dt, 0.05f) : 0.016f;
+  scale_ = scale;
+  focusOrder_.clear();
+  clips_.clear();
+}
+
+IDWriteTextFormat* Ui::format(float size, int align, bool wrap) {
+  int key = (int)(size * 10) * 100 + align * 10 + (wrap ? 1 : 0);
+  auto it = fmtCache_.find(key);
+  if (it != fmtCache_.end()) return it->second;
+  IDWriteTextFormat* f = nullptr;
+  if (FAILED(dw_->CreateTextFormat(font_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                   DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                   size * scale_, L"zh-CN", &f)))
+    return baseFmt_;
+  f->SetTextAlignment(align == 0 ? DWRITE_TEXT_ALIGNMENT_LEADING
+                                 : (align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER
+                                               : DWRITE_TEXT_ALIGNMENT_TRAILING));
+  f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  f->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+  fmtCache_[key] = f;
+  return f;
+}
+
+void Ui::fill(Rect r, float radius, D2D1_COLOR_F color, float alpha) {
+  if (!rt_ || r.w() <= 0 || r.h() <= 0) return;
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(rt_->CreateSolidColorBrush(WithAlpha(color, color.a * alpha), brush.put()))) return;
+  if (radius <= 0.1f)
+    rt_->FillRectangle(D2D1::RectF(r.l, r.t, r.r, r.b), brush.get());
+  else
+    rt_->FillRoundedRectangle(RR(r, radius * scale_), brush.get());
+}
+
+void Ui::stroke(Rect r, float radius, D2D1_COLOR_F color, float width) {
+  if (!rt_) return;
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(rt_->CreateSolidColorBrush(color, brush.put()))) return;
+  if (radius <= 0.1f)
+    rt_->DrawRectangle(D2D1::RectF(r.l, r.t, r.r, r.b), brush.get(), width * scale_);
+  else
+    rt_->DrawRoundedRectangle(RR(r, radius * scale_), brush.get(), width * scale_);
+}
+
+void Ui::text(Rect r, const std::wstring& s, float size, D2D1_COLOR_F color, int align, bool wrap) {
+  if (!rt_ || s.empty()) return;
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(rt_->CreateSolidColorBrush(color, brush.put()))) return;
+  rt_->DrawText(s.c_str(), (UINT32)s.size(), format(size, align, wrap),
+                D2D1::RectF(r.l, r.t, r.r, r.b), brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void Ui::textAt(float x, float y, const std::wstring& s, float size, D2D1_COLOR_F color) {
+  text({x, y, x + 2000, y + size * 2.2f}, s, size, color, 0, false);
+}
+
+float Ui::textW(const std::wstring& s, float size) {
+  if (!baseFmt_) return 0;
+  ComPtr<IDWriteTextLayout> layout;
+  if (FAILED(dw_->CreateTextLayout(s.c_str(), (UINT32)s.size(), format(size, 0, false), 4000,
+                                   200, layout.put())))
+    return 0;
+  DWRITE_TEXT_METRICS m{};
+  layout->GetMetrics(&m);
+  return m.widthIncludingTrailingWhitespace;
+}
+
+void Ui::circle(float cx, float cy, float radius, D2D1_COLOR_F color) {
+  if (!rt_) return;
+  ComPtr<ID2D1SolidColorBrush> brush;
+  if (FAILED(rt_->CreateSolidColorBrush(color, brush.put()))) return;
+  rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush.get());
+}
+
+void Ui::drawBitmap(ID2D1Bitmap* bmp, Rect r, float opacity) {
+  if (!rt_ || !bmp) return;
+  float w = (float)bmp->GetSize().width, h = (float)bmp->GetSize().height;
+  if (w <= 0 || h <= 0) return;
+  // Cover-fit inside the cell, clipped to the rounded rect.
+  float k = std::max(r.w() / w, r.h() / h);
+  float dw = w * k, dh = h * k;
+  Rect dst{(r.l + r.r - dw) * 0.5f, (r.t + r.b - dh) * 0.5f, (r.l + r.r + dw) * 0.5f,
+           (r.t + r.b + dh) * 0.5f};
+  pushClip(r);
+  rt_->DrawBitmap(bmp, D2D1::RectF(dst.l, dst.t, dst.r, dst.b), opacity,
+                  D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                  D2D1::RectF(0, 0, w, h));
+  popClip();
+}
+
+void Ui::pushClip(Rect r) {
+  if (!rt_) return;
+  D2D1_RECT_F rc = D2D1::RectF(r.l, r.t, r.r, r.b);
+  rt_->PushAxisAlignedClip(rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  clips_.push_back(rc);
+}
+
+void Ui::popClip() {
+  if (!rt_ || clips_.empty()) return;
+  rt_->PopAxisAlignedClip();
+  clips_.pop_back();
+}
+
+float Ui::state(int id, Rect r) {
+  float target = hovered(id, r) || focusId == id ? 1.0f : 0.0f;
+  float& v = state_[id];
+  v += (target - v) * std::min(1.0f, dt_ * 16.0f);
+  return v;
+}
+
+bool Ui::hovered(int, Rect r) { return r.contains(in_.x, in_.y); }
+
+bool Ui::clicked(int id, Rect r) {
+  bool result = false;
+  if (in_.pressed && r.contains(in_.x, in_.y)) {
+    activeId_ = id;
+    focusId = id;
+    rippleStart_[id] = GetTickCount64();
+    rippleOrigin_[id] = D2D1::Point2F(in_.x, in_.y);
+  }
+  if (in_.released && activeId_ == id) {
+    if (r.contains(in_.x, in_.y)) result = true;
+    activeId_ = 0;
+  }
+  return result;
+}
+
+void Ui::ripple(int id, Rect r) {
+  auto it = rippleStart_.find(id);
+  if (it == rippleStart_.end()) return;
+  float t = (float)(GetTickCount64() - it->second) / 450.0f;
+  if (t >= 1.0f) {
+    rippleStart_.erase(it);
+    return;
+  }
+  auto org = rippleOrigin_[id];
+  float maxR = std::max(r.w(), r.h()) * 1.2f;
+  float radius = maxR * t;
+  pushClip(r);
+  circle(org.x, org.y, radius, WithAlpha(pal_.onSurface, 0.12f * (1.0f - t)));
+  popClip();
+}
+
+void Ui::card(Rect r, bool high) { fill(r, 12, high ? pal_.surfaceContainerHigh : pal_.surfaceContainer); }
+
+bool Ui::button(int id, Rect r, const std::wstring& label, BtnStyle style) {
+  focusOrder_.push_back(id);
+  float st = state(id, r);
+  bool pressedNow = in_.down && r.contains(in_.x, in_.y) && activeId_ == id;
+  bool activated = clicked(id, r) || keyActivate(id);
+  float radius = r.h() * 0.5f;
+
+  switch (style) {
+    case BtnStyle::Filled:
+      fill(r, radius, pal_.primary);
+      if (st > 0.01f) fill(r, radius, pal_.onPrimary, 0.08f * st);
+      if (pressedNow) fill(r, radius, pal_.onPrimary, 0.10f);
+      text(r, label, 14, pal_.onPrimary, 1);
+      break;
+    case BtnStyle::Tonal:
+      fill(r, radius, pal_.secondaryContainer);
+      if (st > 0.01f) fill(r, radius, pal_.onSecondaryContainer, 0.08f * st);
+      if (pressedNow) fill(r, radius, pal_.onSecondaryContainer, 0.10f);
+      text(r, label, 14, pal_.onSecondaryContainer, 1);
+      break;
+    case BtnStyle::Outlined:
+      fill(r, radius, pal_.surface, st * 0.04f);
+      stroke(r, radius, pal_.outline);
+      if (pressedNow) fill(r, radius, pal_.primary, 0.10f);
+      text(r, label, 14, pal_.primary, 1);
+      break;
+    default:
+      if (st > 0.01f) fill(r, radius, pal_.primary, 0.08f * st);
+      if (pressedNow) fill(r, radius, pal_.primary, 0.10f);
+      text(r, label, 14, pal_.primary, 1);
+      break;
+  }
+  ripple(id, r);
+  if (focusId == id) stroke(r.inset(-2), radius + 2, pal_.primary, 2);
+  return activated;
+}
+
+bool Ui::toggle(int id, Rect r, bool& value) {
+  focusOrder_.push_back(id);
+  const float h = 32 * scale_, w = 52 * scale_;
+  Rect track{r.r - w, (r.t + r.b) * 0.5f - h * 0.5f, r.r, (r.t + r.b) * 0.5f + h * 0.5f};
+  float st = state(id, track);
+  bool activated = clicked(id, track) || keyActivate(id);
+  if (activated) value = !value;
+
+  float t = value ? 1.0f : 0.0f;
+  float& anim = state_[id * 7919 + 13];
+  anim += (t - anim) * std::min(1.0f, dt_ * 18.0f);
+  D2D1_COLOR_F trackColor = value ? pal_.primary : pal_.surfaceContainerHigh;
+  if (!value) {
+    trackColor = pal_.outline;
+    trackColor.a = 0.55f;
+  }
+  fill(track, h * 0.5f, trackColor);
+  if (st > 0.01f && !value) fill(track, h * 0.5f, pal_.onSurface, 0.08f * st);
+
+  float knobR = h * 0.34f;
+  float x0 = track.l + h * 0.5f, x1 = track.r - h * 0.5f;
+  float cx = x0 + (x1 - x0) * anim;
+  circle(cx, (track.t + track.b) * 0.5f, value ? knobR * 1.15f : knobR,
+         value ? pal_.onPrimary : pal_.surfaceContainerHigh);
+  if (value) {
+    // Small checkmark keeps the state readable for colour-blind users.
+    ComPtr<ID2D1SolidColorBrush> b;
+    if (SUCCEEDED(rt_->CreateSolidColorBrush(pal_.primary, b.put()))) {
+      rt_->DrawLine(D2D1::Point2F(cx - 4 * scale_, (track.t + track.b) * 0.5f),
+                    D2D1::Point2F(cx - 1 * scale_, (track.t + track.b) * 0.5f + 3 * scale_),
+                    b.get(), 1.6f * scale_);
+      rt_->DrawLine(D2D1::Point2F(cx - 1 * scale_, (track.t + track.b) * 0.5f + 3 * scale_),
+                    D2D1::Point2F(cx + 4 * scale_, (track.t + track.b) * 0.5f - 3 * scale_),
+                    b.get(), 1.6f * scale_);
+    }
+  }
+  if (focusId == id) stroke(track.inset(-3), h * 0.5f + 3, pal_.primary, 2);
+  (void)activated;
+  return activated;
+}
+
+bool Ui::slider(int id, Rect r, float& value, float minV, float maxV, const std::wstring& suffix) {
+  focusOrder_.push_back(id);
+  Rect track{r.l, (r.t + r.b) * 0.5f - 2, r.r, (r.t + r.b) * 0.5f + 2};
+  bool changed = false;
+  bool hit = r.contains(in_.x, in_.y);
+  if (in_.down && (activeId_ == id || (hit && activeId_ == 0))) {
+    if (in_.pressed && hit) {
+      activeId_ = id;
+      focusId = id;
+    }
+    float t = std::clamp((in_.x - track.l) / std::max(1.0f, track.w()), 0.0f, 1.0f);
+    float nv = minV + (maxV - minV) * t;
+    if (std::fabs(nv - value) > (maxV - minV) * 0.0005f) {
+      value = nv;
+      changed = true;
+    }
+  }
+  if (in_.released && activeId_ == id) activeId_ = 0;
+  if (in_.key == VK_LEFT && focusId == id) {
+    value = std::clamp(value - (maxV - minV) * 0.02f, minV, maxV);
+    changed = true;
+  }
+  if (in_.key == VK_RIGHT && focusId == id) {
+    value = std::clamp(value + (maxV - minV) * 0.02f, minV, maxV);
+    changed = true;
+  }
+
+  float t = (maxV > minV) ? std::clamp((value - minV) / (maxV - minV), 0.0f, 1.0f) : 0.0f;
+  fill(track, 2, pal_.surfaceContainerHigh);
+  Rect act{track.l, track.t, track.l + track.w() * t, track.b};
+  fill(act, 2, pal_.primary);
+  float cx = track.l + track.w() * t;
+  float hover = hit ? 1.0f : 0.0f;
+  circle(cx, (track.t + track.b) * 0.5f, (10 + 4 * hover) * scale_, pal_.primary);
+  if (focusId == id) circle(cx, (track.t + track.b) * 0.5f, 16 * scale_, WithAlpha(pal_.primary, 0.18f));
+  return changed;
+}
+
+int Ui::segmented(int id, Rect r, const std::vector<std::wstring>& labels, int sel) {
+  focusOrder_.push_back(id);
+  fill(r, r.h() * 0.5f, pal_.surfaceContainerHigh);
+  const int n = (int)labels.size();
+  if (n == 0) return sel;
+  const float segW = r.w() / n;
+  int result = sel;
+  for (int i = 0; i < n; ++i) {
+    Rect seg{r.l + segW * i, r.t, r.l + segW * (i + 1), r.b};
+    bool on = (i == sel);
+    if (on) {
+      fill(seg.inset(3), (seg.h() - 6) * 0.5f, pal_.secondaryContainer);
+    }
+    if (seg.contains(in_.x, in_.y) && in_.pressed) {
+      result = i;
+      focusId = id;
+    }
+    if (on && seg.contains(in_.x, in_.y)) fill(seg.inset(3), (seg.h() - 6) * 0.5f, pal_.onSecondaryContainer, 0.06f);
+    text(seg, labels[i], 13, on ? pal_.onSecondaryContainer : pal_.onSurfaceVariant, 1);
+  }
+  if (focusId == id) stroke(r, r.h() * 0.5f, pal_.primary, 2);
+  return result;
+}
+
+bool Ui::chip(int id, Rect r, const std::wstring& label, bool& selected) {
+  focusOrder_.push_back(id);
+  float st = state(id, r);
+  bool activated = clicked(id, r) || keyActivate(id);
+  if (activated) selected = !selected;
+  if (selected) {
+    fill(r, 8, pal_.secondaryContainer);
+    text(r, L"✓ " + label, 12, pal_.onSecondaryContainer, 1);
+  } else {
+    fill(r, 8, pal_.surface, st * 0.04f);
+    stroke(r, 8, pal_.outline);
+    text(r, label, 12, pal_.onSurfaceVariant, 1);
+  }
+  ripple(id, r);
+  return activated;
+}
+
+bool Ui::listItem(int id, Rect r, const std::wstring& title, const std::wstring& sub, bool enabled) {
+  focusOrder_.push_back(id);
+  float st = state(id, r);
+  bool activated = clicked(id, r) || keyActivate(id);
+  if (st > 0.01f) fill(r, 8, enabled ? pal_.onSurface : pal_.outline, 0.08f * st);
+  text({r.l + 12, r.t, r.r - 12, sub.empty() ? r.b : r.t + r.h() * 0.55f}, title, 14,
+       enabled ? pal_.onSurface : pal_.onSurfaceVariant);
+  if (!sub.empty())
+    text({r.l + 12, r.t + r.h() * 0.5f, r.r - 12, r.b}, sub, 12, pal_.onSurfaceVariant);
+  if (focusId == id) stroke(r, 8, pal_.primary, 2);
+  return activated;
+}
+
+bool Ui::rowButton(int id, Rect r) {
+  focusOrder_.push_back(id);
+  float st = state(id, r);
+  bool activated = clicked(id, r) || keyActivate(id);
+  if (st > 0.01f) fill(r, 8, pal_.onSurface, 0.06f * st);
+  return activated;
+}
+
+void Ui::progress(Rect r, float t) {
+  fill(r, r.h() * 0.5f, pal_.surfaceContainerHigh);
+  Rect act{r.l, r.t, r.l + r.w() * std::clamp(t, 0.0f, 1.0f), r.b};
+  fill(act, r.h() * 0.5f, pal_.primary);
+}
+
+void Ui::snackbar(const std::wstring& msg, int ms) {
+  snack_ = msg;
+  snackUntil_ = GetTickCount64() + (ULONGLONG)ms;
+}
+
+void Ui::tooltip(const std::wstring& msg) {
+  if (msg.empty()) return;
+  float w = textW(msg, 12) + 20 * scale_;
+  Rect r{in_.x + 14, in_.y + 18, in_.x + 14 + w, in_.y + 18 + 28 * scale_};
+  fill(r, 6, pal_.surfaceContainerHigh);
+  stroke(r, 6, pal_.outlineVariant);
+  text(r, msg, 12, pal_.onSurfaceVariant, 1);
+}
+
+void Ui::focusNext(bool backwards) {
+  if (focusOrder_.empty()) return;
+  int idx = -1;
+  for (size_t i = 0; i < focusOrder_.size(); ++i)
+    if (focusOrder_[i] == focusId) idx = (int)i;
+  if (idx < 0) idx = backwards ? 0 : -1;
+  int n = (int)focusOrder_.size();
+  focusId = focusOrder_[((idx + (backwards ? -1 : 1)) % n + n) % n];
+}
+
+bool Ui::keyActivate(int id) {
+  return focusId == id && (in_.key == VK_RETURN || in_.key == VK_SPACE);
+}
+
+void Ui::end() {
+  if (in_.key == VK_TAB) focusNext(in_.shift);
+  if (snack_.empty() || GetTickCount64() > snackUntil_) {
+    snack_.clear();
+    return;
+  }
+  if (!rt_) return;
+  float w = std::min(textW(snack_, 13) + 48 * scale_, 520 * scale_);
+  Rect box{(rt_->GetSize().width - w) * 0.5f, rt_->GetSize().height - 72 * scale_,
+           (rt_->GetSize().width + w) * 0.5f, rt_->GetSize().height - 24 * scale_};
+  fill(box, 8, pal_.surfaceContainerHigh);
+  stroke(box, 8, pal_.outlineVariant);
+  text(box, snack_, 13, pal_.onSurface, 1);
+}
+
+}  // namespace tw

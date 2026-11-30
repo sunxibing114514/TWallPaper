@@ -1,0 +1,495 @@
+#include "library.h"
+
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wincodec.h>
+#include <propvarutil.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "common/log.h"
+#include "common/raii.h"
+#include "common/paths.h"
+#include "common/util.h"
+#include "media/video.h"
+
+#pragma comment(lib, "windowscodecs.lib")
+
+namespace tw {
+namespace {
+
+std::wstring RelPathOf(const std::wstring& folder, const std::wstring& file) {
+  if (file.size() > folder.size()) {
+    std::wstring rel = file.substr(folder.size());
+    while (!rel.empty() && (rel.front() == L'\\' || rel.front() == L'/')) rel.erase(rel.begin());
+    return rel;
+  }
+  return FileNameOf(file);
+}
+
+bool WriteJpeg(IWICImagingFactory* wic, IWICBitmapSource* src, const std::wstring& outPath,
+               UINT maxDim) {
+  UINT w = 0, h = 0;
+  src->GetSize(&w, &h);
+  if (!w || !h) return false;
+  ComPtr<IWICBitmapSource> scaled;
+  scaled.attach(src);
+  if (w > maxDim || h > maxDim) {
+    float k = std::min((float)maxDim / w, (float)maxDim / h);
+    UINT nw = std::max(1u, (UINT)(w * k)), nh = std::max(1u, (UINT)(h * k));
+    ComPtr<IWICBitmapScaler> scaler;
+    if (SUCCEEDED(wic->CreateBitmapScaler(scaler.put())) &&
+        SUCCEEDED(scaler->Initialize(src, nw, nh, WICBitmapInterpolationModeFant))) {
+      scaled.reset();
+      scaled.attach(scaler.detach());
+    }
+  }
+  ComPtr<IWICStream> stream;
+  if (FAILED(wic->CreateStream(stream.put()))) return false;
+  if (FAILED(stream->InitializeFromFilename(outPath.c_str(), GENERIC_WRITE))) return false;
+  ComPtr<IWICBitmapEncoder> enc;
+  if (FAILED(wic->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, enc.put()))) return false;
+  if (FAILED(enc->Initialize(stream.get(), WICBitmapEncoderNoCache))) return false;
+  ComPtr<IWICBitmapFrameEncode> frame;
+  ComPtr<IPropertyBag2> props;
+  if (FAILED(enc->CreateNewFrame(frame.put(), props.put()))) return false;
+  if (FAILED(frame->Initialize(props.get()))) return false;
+  if (FAILED(frame->SetSize(w, h))) return false;
+  WICPixelFormatGUID fmt = GUID_WICPixelFormat24bppBGR;
+  frame->SetPixelFormat(&fmt);
+  if (FAILED(frame->WriteSource(scaled.get(), nullptr))) return false;
+  if (FAILED(frame->Commit())) return false;
+  return SUCCEEDED(enc->Commit());
+}
+
+bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& w, UINT& h) {
+  if (!EnsureMfStartup()) return false;
+  ComPtr<IMFAttributes> attrs;
+  MFCreateAttributes(attrs.put(), 1);
+  attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+  ComPtr<IMFSourceReader> reader;
+  if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attrs.get(), reader.put()))) return false;
+  reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+  reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+  ComPtr<IMFMediaType> mt;
+  MFCreateMediaType(mt.put());
+  mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+  mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+  if (FAILED(reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, mt.get())))
+    return false;
+
+  // Skip into the clip a bit so we do not get a black lead-in frame.
+  PROPVARIANT v;
+  PropVariantInit(&v);
+  v.vt = VT_I8;
+  v.hVal.QuadPart = 2000000;  // 200ms, in 100ns units
+  reader->SetCurrentPosition(GUID_NULL, &v);
+  PropVariantClear(&v);
+
+  for (int i = 0; i < 8; ++i) {
+    DWORD idx = 0, flags = 0;
+    LONGLONG ts = 0;
+    ComPtr<IMFSample> sample;
+    if (FAILED(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &idx, &flags, &ts,
+                                  sample.put())))
+      return false;
+    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) return false;
+    if (!sample) continue;
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(sample->ConvertToContiguousBuffer(buf.put()))) return false;
+    ComPtr<IMF2DBuffer> b2d;
+    BYTE* data = nullptr;
+    LONG pitch = 0;
+    if (FAILED(buf->QueryInterface(IID_PPV_ARGS(b2d.put()))) || FAILED(b2d->Lock2D(&data, &pitch)))
+      return false;
+    ComPtr<IMFMediaType> cur;
+    reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, cur.put());
+    UINT32 fw = 0, fh = 0;
+    MFGetAttributeSize(cur.get(), MF_MT_FRAME_SIZE, &fw, &fh);
+    if (!fw || !fh) {
+      b2d->Unlock2D();
+      return false;
+    }
+    w = fw;
+    h = fh;
+    const size_t stride = (size_t)w * 4;
+    pixels.resize(stride * h);
+    // MF RGB32 is bottom-up: flip rows while copying.
+    for (UINT y = 0; y < h; ++y) {
+      const BYTE* row = pitch >= 0 ? data + (size_t)(h - 1 - y) * pitch : data + (size_t)y * (-pitch);
+      memcpy(pixels.data() + (size_t)y * stride, row, stride);
+    }
+    b2d->Unlock2D();
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+const char* FolderStateName(FolderState s) {
+  switch (s) {
+    case FolderState::Missing: return "missing";
+    case FolderState::Unreachable: return "unreachable";
+    default: return "ok";
+  }
+}
+
+Library::Library(ConfigStore& cfg, Notify notify) : cfg_(cfg), notify_(std::move(notify)) {}
+
+Library::~Library() { Stop(); }
+
+void Library::Start() {
+  if (running_) return;
+  wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  running_ = true;
+  worker_ = std::thread([this] { WorkerLoop(); });
+  EnsureDir(ThumbsDir());
+  PruneThumbCache();
+  RescanAsync();
+}
+
+void Library::Stop() {
+  if (!running_) return;
+  SetEvent(stop_);
+  if (worker_.joinable()) worker_.join();
+  running_ = false;
+  CloseHandle(wake_);
+  CloseHandle(stop_);
+  wake_ = stop_ = nullptr;
+}
+
+void Library::PushTask(std::function<void()> task) {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    tasks_.push_back(std::move(task));
+  }
+  if (wake_) SetEvent(wake_);
+}
+
+void Library::WorkerLoop() {
+  for (;;) {
+    std::function<void()> task;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!tasks_.empty()) {
+        task = std::move(tasks_.front());
+        tasks_.erase(tasks_.begin());
+      }
+    }
+    if (task) {
+      task();
+      continue;
+    }
+    HANDLE waits[2] = {stop_, wake_};
+    WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) break;
+  }
+}
+
+void Library::RescanAsync() {
+  PushTask([this] {
+    Config snap = cfg_.Snapshot();
+    std::vector<MediaItem> all;
+    std::vector<FolderStatus> st;
+    for (const auto& f : snap.folders) {
+      FolderStatus fs;
+      fs.id = f.id;
+      if (!f.enabled) {
+        fs.state = FolderState::Ok;
+        st.push_back(fs);
+        continue;
+      }
+      std::wstring dir = Utf8ToWide(f.path);
+      if (!DirExists(dir)) {
+        fs.state = FolderState::Missing;
+        st.push_back(fs);
+        continue;
+      }
+      fs.state = FolderState::Ok;
+      WIN32_FIND_DATAW fd;
+      HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+      if (h == INVALID_HANDLE_VALUE) {
+        fs.state = FolderState::Unreachable;
+        st.push_back(fs);
+        continue;
+      }
+      do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring ext = ExtOf(fd.cFileName);
+        const bool img = IsImageExt(ext), vid = IsVideoExt(ext);
+        if (!img && !vid) continue;
+        MediaItem it;
+        it.folderId = f.id;
+        it.name = fd.cFileName;
+        it.path = dir + L"\\" + fd.cFileName;
+        it.isVideo = vid;
+        it.size = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+        it.mtime = fd.ftLastWriteTime;
+        it.id = MakeItemId(f.id, Narrow(fd.cFileName));
+        all.push_back(std::move(it));
+        ++fs.items;
+      } while (FindNextFileW(h, &fd));
+      FindClose(h);
+      st.push_back(fs);
+    }
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      items_.swap(all);
+      statuses_.swap(st);
+    }
+    ApplyConfigItems();
+    LOGI("library scanned: %zu items", Count());
+    if (notify_) notify_("library");
+  });
+}
+
+void Library::RescanFolderAsync(const std::string& id) {
+  PushTask([this, id] {
+    // Cheap targeted rescan: reuse the full path but only notify at the end.
+    RescanAsync();
+    (void)id;
+  });
+}
+
+void Library::ApplyConfigItems() {
+  Config snap = cfg_.Snapshot();
+  std::lock_guard<std::mutex> lk(mu_);
+  for (auto& it : items_) {
+    it.enabled = true;
+    for (const auto& ci : snap.items) {
+      if (ci.id == it.id) {
+        it.enabled = ci.enabled;
+        break;
+      }
+    }
+  }
+}
+
+void Library::OnFileChanged(const std::string& folderId, const std::vector<std::wstring>& paths) {
+  const Config snap = cfg_.Snapshot();
+  const FolderCfg* fc = nullptr;
+  for (const auto& f : snap.folders)
+    if (f.id == folderId) fc = &f;
+  if (!fc) return;
+  const std::wstring dir = Utf8ToWide(fc->path);
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& p : paths) {
+      std::wstring ext = ExtOf(p);
+      bool img = IsImageExt(ext), vid = IsVideoExt(ext);
+      auto it = std::find_if(items_.begin(), items_.end(), [&](const MediaItem& m) {
+        return _wcsicmp(m.path.c_str(), p.c_str()) == 0;
+      });
+      if (it != items_.end()) {
+        if (!FileExists(p)) {
+          it->missing = true;
+        } else {
+          it->missing = false;
+          it->size = FileSizeOf(p);
+        }
+        continue;
+      }
+      if (!img && !vid) continue;
+      if (!FileExists(p)) continue;
+      MediaItem ni;
+      ni.folderId = folderId;
+      ni.path = p;
+      ni.name = FileNameOf(p);
+      ni.isVideo = vid;
+      ni.size = FileSizeOf(p);
+      ni.id = MakeItemId(folderId, Narrow(RelPathOf(dir, p)));
+      items_.push_back(std::move(ni));
+    }
+    for (auto& st : statuses_)
+      if (st.id == folderId) st.items = items_.size();
+  }
+  if (notify_) notify_("library_incremental");
+}
+
+void Library::MarkFolderState(const std::string& folderId, FolderState st) {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& s : statuses_)
+      if (s.id == folderId) s.state = st;
+  }
+  if (notify_) notify_("folder_state");
+}
+
+void Library::ScanFolder(const FolderCfg&) {}
+
+std::vector<MediaItem> Library::Snapshot() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return items_;
+}
+
+std::vector<FolderStatus> Library::FolderStatuses() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  std::vector<FolderStatus> out = statuses_;
+  for (auto& s : out) {
+    size_t n = 0;
+    for (const auto& it : items_)
+      if (it.folderId == s.id) ++n;
+    s.items = n;
+  }
+  return out;
+}
+
+bool Library::Find(const std::string& id, MediaItem* out) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  for (const auto& it : items_) {
+    if (it.id == id) {
+      if (out) *out = it;
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t Library::Count() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return items_.size();
+}
+
+std::wstring Library::ThumbPathFor(const MediaItem& it) const {
+  return ThumbsDir() + L"\\" + Utf8ToWide(it.id) + L"_" +
+         FormatW(L"%llx", (unsigned long long)it.size) + L".jpg";
+}
+
+bool Library::HasThumb(const MediaItem& it) const { return FileExists(ThumbPathFor(it)); }
+
+void Library::RequestThumb(const MediaItem& it) {
+  if (HasThumb(it)) return;
+  MediaItem copy = it;
+  PushTask([this, copy] { GenerateThumb(copy); });
+}
+
+void Library::GenerateThumb(const MediaItem& it) {
+  std::wstring out = ThumbPathFor(it);
+  if (FileExists(out)) return;
+  EnsureDir(ThumbsDir());
+  ComPtr<IWICImagingFactory> wic;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(wic.put()))))
+    return;
+  bool ok = false;
+  if (!it.isVideo) {
+    ComPtr<IWICBitmapDecoder> dec;
+    if (SUCCEEDED(wic->CreateDecoderFromFilename(it.path.c_str(), nullptr, GENERIC_READ,
+                                                 WICDecodeMetadataCacheOnDemand, dec.put()))) {
+      ComPtr<IWICBitmapFrameDecode> frame;
+      if (SUCCEEDED(dec->GetFrame(0, frame.put()))) {
+        ComPtr<IWICFormatConverter> conv;
+        if (SUCCEEDED(wic->CreateFormatConverter(conv.put())) &&
+            SUCCEEDED(conv->Initialize(frame.get(), GUID_WICPixelFormat24bppBGR,
+                                       WICBitmapDitherTypeNone, nullptr, 0.0,
+                                       WICBitmapPaletteTypeCustom))) {
+          ok = WriteJpeg(wic.get(), conv.get(), out, 512);
+        }
+      }
+    }
+  } else {
+    std::vector<BYTE> pixels;
+    UINT w = 0, h = 0;
+    if (VideoFirstFrame(it.path, pixels, w, h)) {
+      // BGRX -> 24bppBGR in place (stride shrink), keeping top-down order.
+      std::vector<BYTE> bgr((size_t)w * 3 * h);
+      for (UINT y = 0; y < h; ++y) {
+        for (UINT x = 0; x < w; ++x) {
+          const BYTE* s = pixels.data() + ((size_t)y * w + x) * 4;
+          BYTE* d = bgr.data() + ((size_t)y * w + x) * 3;
+          d[0] = s[0];
+          d[1] = s[1];
+          d[2] = s[2];
+        }
+      }
+      ComPtr<IWICBitmap> bmp;
+      if (SUCCEEDED(wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat24bppBGR, w * 3,
+                                                (UINT)bgr.size(), bgr.data(), bmp.put()))) {
+        ok = WriteJpeg(wic.get(), bmp.get(), out, 512);
+      }
+    }
+  }
+  if (ok)
+    LOGI("thumb ok: %s", Narrow(it.name).c_str());
+  else
+    LOGW("thumb failed: %s", Narrow(it.name).c_str());
+  if (notify_) notify_("thumb");
+}
+
+void Library::PruneThumbCache() {
+  const Config snap = cfg_.Snapshot();
+  const uint64_t limit = (uint64_t)snap.thumbCacheLimitMB * 1024ull * 1024ull;
+  struct Entry {
+    std::wstring path;
+    uint64_t size;
+    FILETIME at;
+  };
+  std::vector<Entry> entries;
+  uint64_t total = 0;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((ThumbsDir() + L"\\*.jpg").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+    entries.push_back({ThumbsDir() + L"\\" + fd.cFileName, sz, fd.ftLastAccessTime});
+    total += sz;
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  if (total <= limit) return;
+  std::sort(entries.begin(), entries.end(),
+            [](const Entry& a, const Entry& b) { return CompareFileTime(&a.at, &b.at) < 0; });
+  for (const auto& e : entries) {
+    if (total <= limit) break;
+    DeleteFileW(e.path.c_str());
+    total -= e.size;
+  }
+  LOGI("thumb cache pruned to %llu bytes", (unsigned long long)total);
+}
+
+std::string Library::DominantColor(const std::wstring& imagePath) {
+  ComPtr<IWICImagingFactory> wic;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(wic.put()))))
+    return "#6750A4";
+  ComPtr<IWICBitmapDecoder> dec;
+  if (FAILED(wic->CreateDecoderFromFilename(imagePath.c_str(), nullptr, GENERIC_READ,
+                                            WICDecodeMetadataCacheOnDemand, dec.put())))
+    return "#6750A4";
+  ComPtr<IWICBitmapFrameDecode> frame;
+  if (FAILED(dec->GetFrame(0, frame.put()))) return "#6750A4";
+  ComPtr<IWICFormatConverter> conv;
+  if (FAILED(wic->CreateFormatConverter(conv.put())) ||
+      FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,
+                              nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+    return "#6750A4";
+  ComPtr<IWICBitmapScaler> scaler;
+  const UINT k = 32;
+  if (FAILED(wic->CreateBitmapScaler(scaler.put())) ||
+      FAILED(scaler->Initialize(conv.get(), k, k, WICBitmapInterpolationModeFant)))
+    return "#6750A4";
+  std::vector<BYTE> px(k * k * 3);
+  if (FAILED(scaler->CopyPixels(nullptr, k * 3, (UINT)px.size(), px.data()))) return "#6750A4";
+  double r = 0, g = 0, b = 0, wsum = 0;
+  for (size_t i = 0; i < px.size(); i += 3) {
+    int bb = px[i], gg = px[i + 1], rr = px[i + 2];
+    int mx = std::max({rr, gg, bb}), mn = std::min({rr, gg, bb});
+    double sat = mx == 0 ? 0.0 : (double)(mx - mn) / mx;
+    double lum = (0.2126 * rr + 0.7152 * gg + 0.0722 * bb) / 255.0;
+    double wgt = sat * sat * (1.0 - std::fabs(lum - 0.5));
+    r += rr * wgt;
+    g += gg * wgt;
+    b += bb * wgt;
+    wsum += wgt;
+  }
+  if (wsum < 1e-6) return "#6750A4";
+  char buf[8];
+  snprintf(buf, sizeof(buf), "#%02X%02X%02X", (int)(r / wsum), (int)(g / wsum), (int)(b / wsum));
+  return buf;
+}
+
+}  // namespace tw

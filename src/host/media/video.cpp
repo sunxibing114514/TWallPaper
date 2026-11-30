@@ -1,0 +1,548 @@
+#include "video.h"
+
+#include <d3d11.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <propvarutil.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "common/log.h"
+#include "common/util.h"
+
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "mf.lib")
+
+namespace tw {
+namespace {
+
+bool g_mfStarted = false;
+
+bool HasDll(const wchar_t* name) {
+  HMODULE h = LoadLibraryW(name);
+  if (!h) return false;
+  FreeLibrary(h);
+  return true;
+}
+
+int CountDecoders(const GUID& subtype, bool hwOnly) {
+  MFT_REGISTER_TYPE_INFO in{MFMediaType_Video, subtype};
+  IMFActivate** acts = nullptr;
+  UINT32 n = 0;
+  UINT32 flags = MFT_ENUM_FLAG_SORTANDFILTER;
+  if (hwOnly) flags |= MFT_ENUM_FLAG_HARDWARE;
+  HRESULT hr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, flags, &in, nullptr, &acts, &n);
+  if (FAILED(hr)) return 0;
+  int count = 0;
+  for (UINT32 i = 0; i < n; ++i) {
+    if (hwOnly) {
+      UINT32 hw = 0;
+      if (SUCCEEDED(acts[i]->GetUINT32(MF_TRANSFORM_FLAGS_Attribute, &hw)) && hw == 0) {
+        acts[i]->Release();
+        continue;
+      }
+    }
+    ++count;
+    acts[i]->Release();
+  }
+  CoTaskMemFree(acts);
+  return count;
+}
+
+// Copies a locked system-memory frame into a dynamic BGRA texture (handles bottom-up RGB32).
+bool UploadFrame(ID3D11DeviceContext* ctx, ID3D11Texture2D* tex, const BYTE* data, LONG pitch, UINT w,
+                 UINT h) {
+  D3D11_MAPPED_SUBRESOURCE map{};
+  if (FAILED(ctx->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) return false;
+  auto* dst = static_cast<BYTE*>(map.pData);
+  const size_t srcStride = (size_t)(pitch < 0 ? -pitch : pitch);
+  for (UINT y = 0; y < h; ++y) {
+    const BYTE* srcRow = pitch < 0 ? data + (size_t)(h - 1 - y) * srcStride : data + (size_t)y * srcStride;
+    memcpy(dst + (size_t)y * map.RowPitch, srcRow, std::min<size_t>((size_t)w * 4, srcStride));
+  }
+  ctx->Unmap(tex, 0);
+  return true;
+}
+
+}  // namespace
+
+bool EnsureMfStartup() {
+  if (g_mfStarted) return true;
+  // MFSTARTUP_NOSOCKET: no network stack, no license acquisition path.
+  HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET | MFSTARTUP_LITE);
+  if (FAILED(hr)) {
+    LOGE("MFStartup failed 0x%08lx", (unsigned long)hr);
+    return false;
+  }
+  g_mfStarted = true;
+  return true;
+}
+
+void ShutdownMf() {
+  if (g_mfStarted) {
+    MFShutdown();
+    g_mfStarted = false;
+  }
+}
+
+MediaCaps ProbeMediaCaps(D3dDevice* d3d) {
+  MediaCaps c;
+  if (d3d) c.d3dFeatureLevel = d3d->featureLevel();
+  bool mfplat = HasDll(L"mfplat.dll");
+  bool mfreadwrite = HasDll(L"mfreadwrite.dll");
+  c.mfAvailable = mfplat && mfreadwrite && EnsureMfStartup();
+  if (!c.mfAvailable) {
+    c.note = "Media Foundation 不可用（Windows N 版需安装“媒体功能包”）";
+    return c;
+  }
+  c.hardwareDecode = CountDecoders(MFVideoFormat_H264, true) > 0;
+  c.hevcAvailable = CountDecoders(MFVideoFormat_HEVC, false) > 0;
+  if (d3d && d3d->dev()) {
+    ComPtr<ID3D11VideoDevice> vd;
+    c.videoProcessor = SUCCEEDED(d3d->dev()->QueryInterface(__uuidof(ID3D11VideoDevice), vd.put_void()));
+  }
+  if (!c.hardwareDecode) c.note = "未检测到硬件解码器，视频将使用软件解码（CPU）";
+  return c;
+}
+
+// ───────────────────────────── AudioFeeder ─────────────────────────────
+
+class AudioFeeder {
+ public:
+  ~AudioFeeder() { Stop(); }
+
+  bool Start(const std::wstring& path, IMFPresentationClock* clock, bool muted, double volume,
+             std::string* err) {
+    if (!EnsureMfStartup()) {
+      if (err) *err = "MF unavailable";
+      return false;
+    }
+    clock_ = clock;
+    ComPtr<IMFAttributes> attrs;
+    MFCreateAttributes(attrs.put(), 1);
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_AUDIO_PROCESSING, TRUE);
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attrs.get(), reader_.put()))) {
+      if (err) *err = "audio reader open failed";
+      return false;
+    }
+    reader_->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    if (FAILED(reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM, TRUE))) {
+      if (err) *err = "no audio stream";
+      return false;
+    }
+    ComPtr<IMFMediaType> mt;
+    MFCreateMediaType(mt.put());
+    mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+    if (FAILED(reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, mt.get()))) {
+      if (err) *err = "audio format unsupported";
+      return false;
+    }
+    if (FAILED(MFCreateAudioRendererActivate(activate_.put()))) return false;
+    if (FAILED(activate_->ActivateObject(IID_PPV_ARGS(sink_.put())))) return false;
+    MFGetService(activate_.get(), MR_POLICY_VOLUME_SERVICE, IID_PPV_ARGS(volume_.put()));
+    if (FAILED(sink_->GetStreamSinkByIndex(0, streamSink_.put()))) return false;
+
+    ComPtr<IMFMediaType> actual;
+    if (FAILED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM, actual.put())))
+      return false;
+    ComPtr<IMFMediaTypeHandler> handler;
+    if (FAILED(streamSink_->GetMediaTypeHandler(handler.put()))) return false;
+    if (FAILED(handler->SetCurrentMediaType(actual.get()))) return false;
+
+    if (FAILED(sink_->SetPresentationClock(clock_))) return false;
+    SetVolume(muted, volume);
+
+    stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    thread_ = CreateThread(nullptr, 0, &AudioFeeder::ThreadThunk, this, 0, nullptr);
+    return thread_ != nullptr;
+  }
+
+  void SetVolume(bool muted, double volume) {
+    if (volume_) {
+      volume_->SetMute(muted ? TRUE : FALSE, nullptr);
+      volume_->SetMasterVolume((float)std::clamp(volume, 0.0, 1.0), nullptr);
+    }
+  }
+
+  void Stop() {
+    if (stop_) SetEvent(stop_);
+    if (thread_) {
+      WaitForSingleObject(thread_, 2000);
+      CloseHandle(thread_);
+      thread_ = nullptr;
+    }
+    if (stop_) {
+      CloseHandle(stop_);
+      stop_ = nullptr;
+    }
+    if (sink_) sink_->Shutdown();
+    streamSink_.reset();
+    volume_.reset();
+    sink_.reset();
+    activate_.reset();
+    reader_.reset();
+  }
+
+ private:
+  static DWORD WINAPI ThreadThunk(LPVOID p) {
+    static_cast<AudioFeeder*>(p)->Run();
+    return 0;
+  }
+
+  void Run() {
+    while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
+      DWORD idx = 0, flags = 0;
+      LONGLONG ts = 0;
+      ComPtr<IMFSample> sample;
+      HRESULT hr = reader_->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &idx, &flags, &ts,
+                                       sample.put());
+      if (FAILED(hr)) break;
+      if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        v.vt = VT_I8;
+        v.hVal.QuadPart = 0;
+        reader_->SetCurrentPosition(GUID_NULL, &v);
+        PropVariantClear(&v);
+        continue;
+      }
+      if (!sample) continue;
+      streamSink_->ProcessSample(sample.get());
+    }
+  }
+
+  ComPtr<IMFActivate> activate_;
+  ComPtr<IMFMediaSink> sink_;
+  ComPtr<IMFStreamSink> streamSink_;
+  ComPtr<IMFSimpleAudioVolume> volume_;
+  ComPtr<IMFSourceReader> reader_;
+  IMFPresentationClock* clock_ = nullptr;
+  HANDLE stop_ = nullptr;
+  HANDLE thread_ = nullptr;
+};
+
+// ───────────────────────────── VideoPlayer ─────────────────────────────
+
+VideoPlayer::VideoPlayer() {
+  timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                  TIMER_ALL_ACCESS);
+  if (!timer_) timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+}
+
+VideoPlayer::~VideoPlayer() {
+  Close();
+  if (timer_) {
+    CloseHandle(timer_);
+    timer_ = nullptr;
+  }
+}
+
+bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeight, bool hwAllowed,
+                       bool wantAudio, bool muted, double volume, std::string* err) {
+  Close();
+  d3d_ = &d3d;
+  targetHeightCap_ = targetHeight;
+  if (!EnsureMfStartup()) {
+    if (err) *err = "Media Foundation 不可用";
+    return false;
+  }
+
+  ComPtr<IMFAttributes> attrs;
+  MFCreateAttributes(attrs.put(), 4);
+  attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hwAllowed ? TRUE : FALSE);
+  attrs->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA, FALSE);
+  if (d3d.mfManager()) {
+    attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, d3d.mfManager());
+  }
+  HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), attrs.get(), reader_.put());
+  if (FAILED(hr)) {
+    if (err) *err = "无法打开媒体（容器或编解码器不受支持）";
+    Close();
+    return false;
+  }
+  reader_->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+  if (FAILED(reader_->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE))) {
+    if (err) *err = "没有视频流";
+    Close();
+    return false;
+  }
+
+  // Output type: NV12 for hardware (VideoProcessor converts), RGB32 for software.
+  DXGI_FORMAT wantFmt = hwAllowed && d3d.mfManager() ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
+  ComPtr<IMFMediaType> outType;
+  MFCreateMediaType(outType.put());
+  outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+  outType->SetGUID(MF_MT_SUBTYPE, hwAllowed && d3d.mfManager() ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+  hr = reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
+  if (FAILED(hr) && wantFmt == DXGI_FORMAT_NV12) {
+    LOGW("NV12 output unavailable, falling back to RGB32");
+    outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    hr = reader_->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
+  }
+  if (FAILED(hr)) {
+    if (err) *err = "视频格式不支持";
+    Close();
+    return false;
+  }
+
+  // Protected-content rejection (layer 1: type level).
+  ComPtr<IMFMediaType> cur;
+  if (SUCCEEDED(reader_->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, cur.put())) && cur) {
+    GUID major{};
+    cur->GetGUID(MF_MT_MAJOR_TYPE, &major);
+    if (major == MFMediaType_Protected) {
+      protectedSeen_ = true;
+      if (err) *err = "不支持的视频（受保护内容）";
+      Close();
+      return false;
+    }
+    cur->GetGUID(MF_MT_SUBTYPE, &inFmt_);
+    UINT32 w = 0, h = 0;
+    MFGetAttributeSize(cur.get(), MF_MT_FRAME_SIZE, &w, &h);
+    if (!w || !h) MFGetAttributeSize(outType.get(), MF_MT_FRAME_SIZE, &w, &h);
+    inW_ = w ? w : 1920;
+    inH_ = h ? h : 1080;
+  }
+  if (!inW_ || !inH_) {
+    inW_ = 1920;
+    inH_ = 1080;
+  }
+  hw_ = (inFmt_ == DXGI_FORMAT_NV12);
+
+  int cap = targetHeightCap_ > 0 ? targetHeightCap_ : (int)inH_;
+  float k = std::min(1.0f, (float)cap / (float)inH_);
+  outW_ = std::max(2u, (UINT)((float)inW_ * k) & ~1u);
+  outH_ = std::max(2u, (UINT)((float)inH_ * k) & ~1u);
+
+  // Presentation clock (also drives audio scheduling).
+  MFCreateSystemTimeSource(timeSource_.put());
+  MFCreatePresentationClock(clock_.put());
+  if (clock_ && timeSource_) {
+    clock_->SetTimeSource(timeSource_.get());
+    clock_->Start(0);
+  }
+
+  if (hw_) {
+    if (FAILED(d3d.dev()->QueryInterface(__uuidof(ID3D11VideoDevice), videoDevice_.put_void())) ||
+        FAILED(d3d.ctx()->QueryInterface(__uuidof(ID3D11VideoContext), videoContext_.put_void()))) {
+      LOGW("ID3D11VideoDevice/Context unavailable; disabling hardware path");
+      hw_ = false;
+    } else if (FAILED(EnsureProcessor(inW_, inH_, DXGI_FORMAT_NV12))) {
+      LOGW("video processor setup failed; falling back to software");
+      hw_ = false;
+    }
+  }
+  if (hw_) {
+    if (!d3d.CreateBgraTarget(outW_, outH_, target_)) {
+      hw_ = false;
+    }
+  }
+  if (!hw_) {
+    // Software path: dynamic RGB32 texture, GPU-side scaling in the shader.
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = inW_;
+    d.Height = inH_;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_DYNAMIC;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    if (FAILED(d3d.dev()->CreateTexture2D(&d, nullptr, dynamicTex_.put()))) {
+      if (err) *err = "创建软件解码纹理失败";
+      Close();
+      return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    d3d.dev()->CreateShaderResourceView(dynamicTex_.get(), &sd, dynamicSrv_.put());
+    outW_ = inW_;
+    outH_ = inH_;
+  }
+
+  if (wantAudio) {
+    audio_ = std::make_unique<AudioFeeder>();
+    std::string aerr;
+    audioOn_ = audio_->Start(path, clock_.get(), muted, volume, &aerr);
+    if (!audioOn_) LOGW("audio disabled: %s", aerr.c_str());
+  }
+  LOGI("video open: %s hw=%d in=%ux%u out=%ux%u audio=%d", Narrow(FileNameOf(path)).c_str(),
+       hw_ ? 1 : 0, inW_, inH_, outW_, outH_, audioOn_ ? 1 : 0);
+  return true;
+}
+
+HRESULT VideoPlayer::EnsureProcessor(UINT inW, UINT inH, DXGI_FORMAT inFmt) {
+  if (!videoDevice_ || !videoContext_) return E_FAIL;
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC cd{};
+  cd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  cd.InputWidth = inW;
+  cd.InputHeight = inH;
+  cd.OutputWidth = outW_;
+  cd.OutputHeight = outH_;
+  cd.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+  HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&cd, vpEnum_.put());
+  if (FAILED(hr)) return hr;
+  hr = videoDevice_->CreateVideoProcessor(vpEnum_.get(), 0, vp_.put());
+  if (FAILED(hr)) return hr;
+  videoContext_->VideoProcessorSetStreamFrameFormat(vp_.get(), 0,
+                                                   D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+  videoContext_->VideoProcessorSetStreamAutoProcessingMode(vp_.get(), 0, FALSE);
+  (void)inFmt;
+  return S_OK;
+}
+
+HRESULT VideoPlayer::BlitToTarget(ID3D11Texture2D* src) {
+  if (!src || !vp_ || !target_.rtv) return E_FAIL;
+  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd{};
+  ivd.FourCC = 0;
+  ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+  ivd.Texture2D.ArraySlice = 0;
+  ComPtr<ID3D11VideoProcessorInputView> inView;
+  HRESULT hr = videoDevice_->CreateVideoProcessorInputView(src, vpEnum_.get(), &ivd, inView.put());
+  if (FAILED(hr)) return hr;
+
+  D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd{};
+  ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+  ovd.Texture2D.MipSlice = 0;
+  ComPtr<ID3D11VideoProcessorOutputView> outView;
+  hr = videoDevice_->CreateVideoProcessorOutputView(target_.tex.get(), vpEnum_.get(), &ovd,
+                                                    outView.put());
+  if (FAILED(hr)) return hr;
+
+  D3D11_VIDEO_PROCESSOR_STREAM stream{};
+  stream.Enable = TRUE;
+  stream.pInputSurface = inView.get();
+  return videoContext_->VideoProcessorBlt(vp_.get(), outView.get(), 0, 1, &stream);
+}
+
+HRESULT VideoPlayer::NextFrame(ID3D11Texture2D** tex, ID3D11ShaderResourceView** srv,
+                               LONGLONG* tsHns) {
+  if (!reader_) return E_FAIL;
+  *tex = nullptr;
+  *srv = nullptr;
+  *tsHns = 0;
+
+  for (int guard = 0; guard < 64; ++guard) {
+    DWORD idx = 0, flags = 0;
+    LONGLONG ts = 0;
+    ComPtr<IMFSample> sample;
+    HRESULT hr = reader_->ReadSample(videoStream_, 0, &idx, &flags, &ts, sample.put());
+    if (FAILED(hr)) return hr;
+    if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+      SeekToStart();
+      continue;
+    }
+    if (!sample) continue;  // stream tick / not ready
+
+    // Layer 2: protected sample.
+    ComPtr<IUnknown> prot;
+    if (SUCCEEDED(sample->GetUnknown(MFSampleExtension_Content_Protection, IID_PPV_ARGS(prot.put()))) &&
+        prot) {
+      protectedSeen_ = true;
+      return MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
+    }
+
+    *tsHns = ts ? ts : 0;
+    if (hw_) {
+      ComPtr<IMFMediaBuffer> buf;
+      if (FAILED(sample->GetBufferByIndex(0, buf.put()))) return E_FAIL;
+      ComPtr<ID3D11Texture2D> srcTex;
+      if (FAILED(MFGetService(buf.get(), MR_BUFFER_SERVICE, IID_PPV_ARGS(srcTex.put()))) || !srcTex) {
+        LOGW("decoder buffer is not a D3D11 texture; dropping hardware path");
+        return E_FAIL;
+      }
+      hr = BlitToTarget(srcTex.get());
+      if (FAILED(hr)) return hr;
+      *tex = target_.tex.get();
+      *srv = target_.srv.get();
+      return S_OK;
+    }
+
+    // Software path: copy decoded RGB32 into the dynamic texture.
+    ComPtr<IMFMediaBuffer> buf;
+    if (FAILED(sample->ConvertToContiguousBuffer(buf.put()))) return E_FAIL;
+    ComPtr<IMF2DBuffer> buf2d;
+    BYTE* data = nullptr;
+    LONG pitch = 0;
+    if (SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(buf2d.put()))) &&
+        SUCCEEDED(buf2d->Lock2D(&data, &pitch))) {
+      bool ok = UploadFrame(d3d_->ctx(), dynamicTex_.get(), data, pitch, inW_, inH_);
+      buf2d->Unlock2D();
+      if (!ok) return E_FAIL;
+    } else {
+      BYTE* p = nullptr;
+      DWORD len = 0;
+      if (FAILED(buf->Lock(&p, nullptr, &len))) return E_FAIL;
+      bool ok = UploadFrame(d3d_->ctx(), dynamicTex_.get(), p, (LONG)(inW_ * 4), inW_, inH_);
+      buf->Unlock();
+      if (!ok) return E_FAIL;
+    }
+    *tex = dynamicTex_.get();
+    *srv = dynamicSrv_.get();
+    return S_OK;
+  }
+  return E_FAIL;
+}
+
+void VideoPlayer::SeekToStart() {
+  if (!reader_) return;
+  PROPVARIANT v;
+  PropVariantInit(&v);
+  v.vt = VT_I8;
+  v.hVal.QuadPart = 0;
+  reader_->SetCurrentPosition(GUID_NULL, &v);
+  PropVariantClear(&v);
+  if (clock_) clock_->Start(0);  // keep 0-based timestamps in sync after seek
+}
+
+LONGLONG VideoPlayer::ClockNow() const {
+  if (!clock_) return 0;
+  MFTIME t = 0;
+  clock_->GetTime(&t);
+  return t;
+}
+
+void VideoPlayer::WaitFrame(LONGLONG tsHns, double rate) const {
+  if (rate <= 0.0) rate = 1.0;
+  LONGLONG target = (LONGLONG)((double)tsHns / rate);
+  WaitUntilHns(target, ClockNow(), timer_);
+}
+
+void VideoPlayer::SetAudio(bool muted, double volume) {
+  if (audio_) audio_->SetVolume(muted, volume);
+}
+
+void VideoPlayer::Close() {
+  if (audio_) {
+    audio_->Stop();
+    audio_.reset();
+  }
+  audioOn_ = false;
+  if (clock_) clock_->Stop();
+  vp_.reset();
+  vpEnum_.reset();
+  videoContext_.reset();
+  videoDevice_.reset();
+  target_ = Texture2DRes{};
+  dynamicSrv_.reset();
+  dynamicTex_.reset();
+  timeSource_.reset();
+  clock_.reset();
+  reader_.reset();
+  inW_ = inH_ = outW_ = outH_ = 0;
+  inFmt_ = DXGI_FORMAT_UNKNOWN;
+  hw_ = false;
+  d3d_ = nullptr;
+}
+
+}  // namespace tw

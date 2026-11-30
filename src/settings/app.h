@@ -1,0 +1,75 @@
+#pragma once
+#include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wincodec.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "common/json.h"
+#include "common/raii.h"
+#include "ipc_client.h"
+#include "pages.h"
+#include "theme.h"
+#include "ui.h"
+
+namespace tw {
+
+class App {
+ public:
+  int Run(HINSTANCE inst, int attachPid);
+  ~App();
+
+ private:
+  static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+  LRESULT Handle(HWND, UINT, WPARAM, LPARAM);
+
+  bool InitGraphics();
+  void Paint();
+  void DrawRail(Ui& ui, float w, float h);
+  float DrawContent(Ui& ui, float x, float y, float w);
+  void RebuildPalette();
+  void OnSnapshot(const Json& msg);
+  void OnEvent(const Json& msg);
+  void SendPatch(const Json& patches);
+  void Command(const char* name, Json args);
+  void Toast(const std::wstring& text);
+  ID2D1Bitmap* Thumb(const std::wstring& path);
+  std::wstring PickFolder();
+  std::vector<std::wstring> PickFiles();
+  void OnDrop(HDROP drop);
+  void RequestClose();
+  void KickAnimation();
+
+  HWND hwnd_ = nullptr;
+  HINSTANCE inst_ = nullptr;
+  ComPtr<ID2D1Factory> d2d_;
+  ComPtr<ID2D1HwndRenderTarget> rt_;
+  ComPtr<IDWriteFactory> dw_;
+  ComPtr<IWICImagingFactory> wic_;
+  Ui ui_;
+  Palette pal_{};
+  SettingsState state_;
+  Actions actions_;
+  IpcClient ipc_;
+  int page_ = kPageLibrary;
+  float scroll_ = 0;
+  float contentH_ = 0;
+  float scale_ = 1.0f;
+  UINT dpi_ = 96;
+  Input input_{};
+  ULONGLONG lastInput_ = 0;
+  bool animating_ = false;
+  bool dragging_ = false;
+  POINT dragStart_{};
+  RECT dragRect_{};
+  std::map<std::wstring, ID2D1Bitmap*> thumbs_;
+  std::wstring pendingToast_;
+  ULONGLONG toastUntil_ = 0;
+  bool closeAfterQuit_ = false;
+  int attachPid_ = 0;
+};
+
+}  // namespace tw

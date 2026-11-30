@@ -1,0 +1,799 @@
+#include "host_app.h"
+
+#include <shlobj.h>
+#include <shellapi.h>
+#include <wtsapi32.h>
+
+#include <algorithm>
+
+#include "common/ipc.h"
+#include "common/log.h"
+#include "common/paths.h"
+#include "common/util.h"
+#include "common/win_version.h"
+
+namespace tw {
+namespace {
+
+constexpr wchar_t kHostClass[] = L"TWallPaperHostWnd";
+constexpr UINT WM_APP_RUN = WM_APP + 1;
+constexpr UINT_PTR kRotationTimerId = 1;
+constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kRunValue[] = L"TWallPaper";
+
+struct EventPack {
+  std::function<void()> fn;
+};
+
+void PostPack(HWND hwnd, std::function<void()> fn) {
+  auto* p = new EventPack{std::move(fn)};
+  if (!PostMessageW(hwnd, WM_APP_RUN, 0, reinterpret_cast<LPARAM>(p))) delete p;
+}
+
+std::wstring SettingsExePath() {
+  std::wstring dir = DirOf(ExePath());
+  return JoinPath(dir, L"TWallPaper.Settings.exe");
+}
+
+}  // namespace
+
+HostApp::~HostApp() { Shutdown(); }
+
+LRESULT CALLBACK HostApp::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* self = reinterpret_cast<HostApp*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+  if (msg == WM_NCCREATE) {
+    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+    self = static_cast<HostApp*>(cs->lpCreateParams);
+    SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    self->hwnd_ = h;
+  }
+  return self ? self->Handle(h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+}
+
+int HostApp::Run(HINSTANCE inst) {
+  inst_ = inst;
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = &HostApp::WndProc;
+  wc.hInstance = inst;
+  wc.lpszClassName = kHostClass;
+  if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
+
+  // Hidden top-level window: message-only windows do not receive broadcasts (TaskbarCreated).
+  HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, kHostClass, L"TWallPaper", WS_POPUP, 0, 0, 0, 0,
+                              nullptr, nullptr, inst, this);
+  if (!hwnd) return 2;
+
+  if (!Init()) {
+    DestroyWindow(hwnd);
+    return 3;
+  }
+
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  Shutdown();
+  return 0;
+}
+
+bool HostApp::Init() {
+  taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
+  std::string err;
+  cfg_.Load(&err);
+  if (!err.empty()) LOGW("config load: %s", err.c_str());
+
+  if (!d3d_.Create(&err)) {
+    LOGE("d3d init failed: %s", err.c_str());
+    MessageBoxW(nullptr, L"无法初始化 Direct3D 11 设备，程序无法渲染壁纸。", L"TWallPaper",
+                MB_OK | MB_ICONERROR);
+    return false;
+  }
+  caps_ = ProbeMediaCaps(&d3d_);
+  monitors_.Refresh();
+
+  engine_ = std::make_unique<Engine>(Engine::Deps{&cfg_, &d3d_, &mounter_, &monitors_,
+                                                  library_.get(),
+                                                  [this] {
+                                                    if (hwnd_)
+                                                      PostPack(hwnd_, [this] { ShowNext(false); });
+                                                  }});
+
+  MountDesktop();
+  engine_->Start();
+  engine_->SetEnabled(cfg_.GetSnapshot().wallpaperEnabled);
+
+  library_ = std::make_unique<Library>(cfg_, [this](const std::string& kind) {
+    if (hwnd_)
+      PostPack(hwnd_, [this, kind] {
+        RebuildPlaylist();
+        if (currentId_.empty() && !playlist_.items().empty()) ShowNext(false);
+        BroadcastSnapshot();
+        BroadcastEvent("library", Json(kind));
+        UpdateTrayState();
+      });
+  });
+  library_->Start();
+
+  StartWatching();
+
+  if (cfg_.GetSnapshot().trayIconEnabled) tray_.Add(hwnd_, nullptr, L"TWallPaper");
+
+  power_ = std::make_unique<PowerMonitor>();
+  power_->Start(hwnd_, [this] {
+    if (!engine_) return;
+    engine_->SetPaused(power_->shouldPause(), power_->displayOff() ? "display-off"
+                                                                  : "fullscreen/lock");
+    engine_->SetLowPower(power_->onBattery());
+  });
+
+  ipc_ = std::make_unique<IpcServer>();
+  ipc_->Start(
+      [this](int sid, const Json& msg) {
+        std::string text = msg.Dump(0);
+        PostPack(hwnd_, [this, sid, text] {
+          Json j;
+          if (IpcParse(text, j)) HandleIpc(sid, j);
+        });
+      },
+      [this](int sid, bool connected) {
+        PostPack(hwnd_, [this, sid, connected] {
+          if (connected) {
+            lastSessionId_ = sid;
+            ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
+            ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
+          } else {
+            LOGI("settings session %d gone", sid);
+          }
+        });
+      });
+
+  RebuildPlaylist();
+  UpdateRotationTimer();
+  UpdateTrayState();
+
+  const Config snap = cfg_.GetSnapshot();
+  if (!snap.state.lastItemId.empty()) ShowItemById(snap.state.lastItemId, false);
+  if (currentId_.empty() && !playlist_.items().empty()) ShowNext(false);
+  return true;
+}
+
+void HostApp::Shutdown() {
+  if (shuttingDown_) return;
+  shuttingDown_ = true;
+  StopWatching();
+  if (rotationTimer_ && hwnd_) KillTimer(hwnd_, kRotationTimerId);
+  rotationTimer_ = 0;
+  if (power_) power_->Stop();
+  if (ipc_) ipc_->Stop();
+  if (engine_) engine_->Stop();
+  if (library_) library_->Stop();
+  tray_.Remove();
+  mounter_.Unmount();
+  d3d_.Destroy();
+  ShutdownMf();
+}
+
+bool HostApp::MountDesktop() {
+  if (!cfg_.GetSnapshot().wallpaperEnabled) return false;
+  std::string err;
+  if (mounter_.Mount(d3d_, monitors_.all(), &err)) {
+    UpdateTrayState();
+    return true;
+  }
+  LOGE("desktop mount failed: %s", err.c_str());
+  // Degrade: static wallpaper using the cached thumbnail of the current item (never a media copy).
+  bool ok = false;
+  if (!currentId_.empty()) {
+    MediaItem it;
+    if (library_ && library_->Find(currentId_, &it)) {
+      std::wstring thumb = library_->ThumbPathFor(it);
+      std::string serr;
+      if (FileExists(it.path) && !it.isVideo) {
+        ok = mounter_.ApplyStaticFallback(it.path, &serr);
+      } else if (FileExists(thumb)) {
+        ok = mounter_.ApplyStaticFallback(thumb, &serr);
+      }
+    }
+  }
+  if (!ok) mounter_.ApplySolidFallback(RGB(0, 0, 0));
+  if (engine_) {
+    engine_->RequestRedraw();
+  }
+  tray_.SetTip(L"TWallPaper - 已降级为静态壁纸（当前系统不支持注入）");
+  return false;
+}
+
+void HostApp::RemountDesktop() {
+  if (!cfg_.GetSnapshot().wallpaperEnabled) return;
+  mounter_.Unmount();
+  MountDesktop();
+  if (engine_) engine_->RequestRedraw();
+}
+
+void HostApp::StartWatching() {
+  StopWatching();
+  const Config snap = cfg_.GetSnapshot();
+  if (!snap.watchEnabled) return;
+  for (const auto& f : snap.folders) {
+    if (!f.enabled || !f.watchEnabled) continue;
+    auto w = std::make_unique<FolderWatcher>();
+    std::wstring dir = Utf8ToWide(f.path);
+    std::string fid = f.id;
+    if (!w->Start(fid, dir, snap.watchDebounceMs,
+                  [this](const std::string& folderId, std::vector<std::wstring> paths,
+                         bool unreachable) {
+                    if (!hwnd_) return;
+                    PostPack(hwnd_, [this, folderId, paths, unreachable] {
+                      if (!library_) return;
+                      if (unreachable) {
+                        library_->MarkFolderState(folderId, FolderState::Unreachable);
+                        BroadcastEvent("folder_state", Json(folderId));
+                        return;
+                      }
+                      library_->OnFileChanged(folderId, paths);
+                      RebuildPlaylist();
+                      BroadcastSnapshot();
+                    });
+                  })) {
+      LOGW("watch start failed for %s", f.path.c_str());
+    } else {
+      watchers_.push_back(std::move(w));
+    }
+  }
+  LOGI("watching %zu folders", watchers_.size());
+}
+
+void HostApp::StopWatching() {
+  for (auto& w : watchers_) w->Stop();
+  watchers_.clear();
+}
+
+void HostApp::ReloadWatchers() { StartWatching(); }
+
+void HostApp::RebuildPlaylist() {
+  if (!library_) return;
+  playlist_.Rebuild(cfg_.GetSnapshot(), library_->Snapshot());
+}
+
+void HostApp::ShowNext(bool userInitiated) {
+  RebuildPlaylist();
+  const auto& items = playlist_.items();
+  if (items.empty()) {
+    LOGW("no playable items");
+    BroadcastEvent("empty_library", Json());
+    return;
+  }
+  int idx = playlist_.Next(currentId_);
+  if (idx < 0 || idx >= (int)items.size()) return;
+  ShowItemById(items[idx].id, cfg_.GetSnapshot().rotation.transition == "fade");
+  if (userInitiated && rotationTimer_) {
+    // Manual "next" restarts the interval so the user does not get an immediate auto-advance.
+    UpdateRotationTimer();
+  }
+}
+
+void HostApp::ShowItemById(const std::string& id, bool fade) {
+  if (!library_) return;
+  MediaItem it;
+  if (!library_->Find(id, &it) || it.missing) {
+    LOGW("item unavailable: %s", id.c_str());
+    return;
+  }
+  currentId_ = id;
+  if (engine_) engine_->ShowItem(it, fade);
+  std::string itemId = id;
+  cfg_.Mutate(
+      [](Config& c, void* user) { c.state.lastItemId = *static_cast<std::string*>(user); }, &itemId);
+  SaveConfig();
+  BroadcastEvent("now_playing",
+                 [&] {
+                   Json j = Json::MakeObject();
+                   j.Set("itemId", id);
+                   j.Set("name", Narrow(it.name));
+                   j.Set("isVideo", it.isVideo);
+                   return j;
+                 }());
+  UpdateTrayState();
+}
+
+void HostApp::ApplyEnabled(bool on) {
+  if (!engine_) return;
+  engine_->SetEnabled(on);
+  if (on) {
+    if (!mounter_.mounted()) MountDesktop();
+    if (!currentId_.empty()) {
+      MediaItem it;
+      if (library_ && library_->Find(currentId_, &it)) engine_->ShowItem(it, true);
+    }
+  } else {
+    mounter_.Unmount();
+  }
+  BroadcastEvent("wallpaper_state", Json(on));
+  BroadcastSnapshot();
+}
+
+void HostApp::UpdateRotationTimer() {
+  if (rotationTimer_ && hwnd_) {
+    KillTimer(hwnd_, kRotationTimerId);
+    rotationTimer_ = 0;
+  }
+  const Config snap = cfg_.GetSnapshot();
+  if (!snap.rotation.enabled || rotationPaused_ || !snap.wallpaperEnabled || !hwnd_) return;
+  UINT ms = (UINT)std::clamp<int64_t>((int64_t)snap.rotation.intervalSec * 1000, 5000, 86400000);
+  rotationTimer_ = SetTimer(hwnd_, kRotationTimerId, ms, nullptr);
+}
+
+void HostApp::UpdateTrayState() {
+  const Config snap = cfg_.GetSnapshot();
+  std::wstring tip = L"TWallPaper";
+  if (!snap.wallpaperEnabled)
+    tip += L" - 壁纸已关闭";
+  else if (rotationPaused_)
+    tip += L" - 轮播已暂停";
+  tray_.SetTip(tip);
+}
+
+void HostApp::OpenSettings() {
+  std::wstring exe = SettingsExePath();
+  if (!FileExists(exe)) {
+    MessageBoxW(nullptr, L"未找到 TWallPaper.Settings.exe（应与 Host 在同一目录）。",
+                L"TWallPaper", MB_OK | MB_ICONWARNING);
+    return;
+  }
+  std::wstring cmd = L"\"" + exe + L"\" --attach " + std::to_wstring(GetCurrentProcessId());
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  } else {
+    LOGE("CreateProcess(settings) failed %lu", GetLastError());
+  }
+}
+
+void HostApp::SetAutostartReg(bool on) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return;
+  if (on) {
+    std::wstring cmd = L"\"" + ExePath() + L"\" --autostart";
+    RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                   (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+  } else {
+    RegDeleteValueW(key, kRunValue);
+  }
+  RegCloseKey(key);
+}
+
+Json HostApp::BuildWelcome() {
+  Json p = Json::MakeObject();
+  p.Set("hostVersion", "1.0.0");
+  p.Set("topology", TopologyName(mounter_.topology()));
+  p.Set("mountLevel", MountLevelName(mounter_.level()));
+  Json caps = Json::MakeObject();
+  caps.Set("mf", caps_.mfAvailable);
+  caps.Set("hwDecode", caps_.hardwareDecode);
+  caps.Set("hevc", caps_.hevcAvailable);
+  caps.Set("videoProcessor", caps_.videoProcessor);
+  caps.Set("d3dFL", caps_.d3dFeatureLevel);
+  caps.Set("note", caps_.note);
+  p.Set("caps", caps);
+  Json os = Json::MakeObject();
+  OsInfo info = GetOsInfo();
+  os.Set("build", (int)info.build);
+  os.Set("major", (int)info.major);
+  p.Set("os", os);
+  return p;
+}
+
+Json HostApp::BuildSnapshot() {
+  Json p = Json::MakeObject();
+  p.Set("config", cfg_.GetSnapshot().ToJson());
+
+  Json folders = Json::MakeArray();
+  if (library_) {
+    for (const auto& fs : library_->FolderStatuses()) {
+      Json f = Json::MakeObject();
+      f.Set("id", fs.id);
+      f.Set("state", FolderStateName(fs.state));
+      f.Set("items", (int)fs.items);
+      folders.Push(std::move(f));
+    }
+  }
+  p.Set("folders", folders);
+
+  Json items = Json::MakeArray();
+  if (library_) {
+    size_t n = 0;
+    for (const auto& it : library_->Snapshot()) {
+      if (n++ > 5000) break;
+      Json o = Json::MakeObject();
+      o.Set("id", it.id);
+      o.Set("folderId", it.folderId);
+      o.Set("name", Narrow(it.name));
+      o.Set("path", Narrow(it.path));
+      o.Set("isVideo", it.isVideo);
+      o.Set("enabled", it.enabled);
+      o.Set("missing", it.missing);
+      o.Set("hasThumb", library_->HasThumb(it));
+      items.Push(std::move(o));
+    }
+  }
+  p.Set("items", items);
+
+  if (engine_) {
+    engine_->PollProcessStats();
+    Engine::Status st = engine_->GetStatus();
+    Json perf = Json::MakeObject();
+    perf.Set("cpuPct", st.cpuPct);
+    perf.Set("wsMb", (int)st.workingSetMb);
+    perf.Set("handles", st.handles);
+    perf.Set("fps", st.fps);
+    perf.Set("decodeMode", st.decodeMode);
+    perf.Set("hwDecode", st.hwDecode);
+    perf.Set("topology", st.topology);
+    perf.Set("mountLevel", st.mountLevel);
+    perf.Set("paused", st.paused);
+    perf.Set("nowPlaying", st.itemName);
+    perf.Set("error", st.error);
+    perf.Set("watchHandles", (int)watchers_.size());
+    p.Set("perf", perf);
+  }
+  p.Set("rotationPaused", rotationPaused_);
+  p.Set("nowPlaying", currentId_);
+  return p;
+}
+
+void HostApp::BroadcastSnapshot() {
+  if (!ipc_ || ipc_->sessionCount() == 0) return;
+  ipc_->Broadcast(IpcMake("snapshot", BuildSnapshot()));
+}
+
+void HostApp::BroadcastEvent(const char* kind, const Json& data) {
+  if (!ipc_ || ipc_->sessionCount() == 0) return;
+  Json p = Json::MakeObject();
+  p.Set("kind", kind);
+  p.Set("data", data);
+  ipc_->Broadcast(IpcMake("event", p));
+}
+
+void HostApp::SaveConfig() {
+  std::string err;
+  if (!cfg_.Save(&err)) LOGE("config save failed: %s", err.c_str());
+}
+
+void HostApp::PostEvent(std::function<void()> fn) {
+  if (hwnd_) PostPack(hwnd_, std::move(fn));
+}
+
+void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) {
+  LOGI("ipc command: %s", name.c_str());
+  if (name == "open_settings") {
+    OpenSettings();
+  } else if (name == "next") {
+    ShowNext(true);
+  } else if (name == "prev") {
+    RebuildPlaylist();
+    const auto& items = playlist_.items();
+    if (!items.empty()) {
+      int cur = -1;
+      for (size_t i = 0; i < items.size(); ++i)
+        if (items[i].id == currentId_) cur = (int)i;
+      int prev = cur <= 0 ? (int)items.size() - 1 : cur - 1;
+      ShowItemById(items[prev].id, true);
+    }
+  } else if (name == "pause_rotation") {
+    rotationPaused_ = true;
+    UpdateRotationTimer();
+    UpdateTrayState();
+    BroadcastSnapshot();
+  } else if (name == "resume_rotation") {
+    rotationPaused_ = false;
+    UpdateRotationTimer();
+    UpdateTrayState();
+    BroadcastSnapshot();
+  } else if (name == "set_wallpaper_enabled") {
+    bool on = args["value"].AsBool(true);
+    cfg_.Mutate([](Config& c, void* u) { c.wallpaperEnabled = *static_cast<bool*>(u); }, &on);
+    SaveConfig();
+    ApplyEnabled(on);
+    UpdateRotationTimer();
+  } else if (name == "add_folder") {
+    std::string path = args["path"].AsString();
+    if (path.empty() || !DirExists(Utf8ToWide(path))) {
+      BroadcastEvent("error", Json("文件夹不存在或不可访问"));
+      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      return;
+    }
+    std::string perr;
+    if (!cfg_.AddFolder(path, &perr)) {
+      BroadcastEvent("error", Json(perr));
+      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      return;
+    }
+    SaveConfig();
+    if (library_) library_->RescanAsync();
+    ReloadWatchers();
+    BroadcastSnapshot();
+  } else if (name == "prune_thumbs") {
+    if (library_) library_->PruneThumbCache();
+    BroadcastEvent("thumb_cache_pruned", Json());
+  } else if (name == "rescan") {
+    if (library_) library_->RescanAsync();
+  } else if (name == "rescan_folder") {
+    if (library_) library_->RescanFolderAsync(args["folderId"].AsString());
+  } else if (name == "relocate_folder") {
+    std::string fid = args["folderId"].AsString();
+    std::string path = args["path"].AsString();
+    std::pair<std::string, std::string> reloc{fid, path};
+    cfg_.Mutate(
+        [](Config& c, void* u) {
+          auto* pair = static_cast<std::pair<std::string, std::string>*>(u);
+          for (auto& f : c.folders)
+            if (f.id == pair->first) f.path = pair->second;
+        },
+        &reloc);
+    SaveConfig();
+    if (library_) library_->RescanAsync();
+    ReloadWatchers();
+  } else if (name == "import") {
+    std::vector<std::string> files;
+    if (const auto* arr = args["files"].arrayPtr())
+      for (const auto& f : *arr) files.push_back(f.AsString());
+    ImportFiles(args["folderId"].AsString(), files, args["mode"].AsString("copy"),
+                args["conflict"].AsString("rename"));
+  } else if (name == "cancel_import") {
+    importer_.Cancel(args["jobId"].AsString());
+  } else if (name == "export_config") {
+    BroadcastEvent("config_export", Json(cfg_.GetSnapshot().ToJson().Dump(2)));
+  } else if (name == "import_config") {
+    Json j;
+    std::string err;
+    if (Json::Parse(args["text"].AsString(), j, &err)) {
+      Config next = Config::FromJson(j);
+      next.Normalize();
+      cfg_.Mutate(
+          [](Config& c, void* u) { c = *static_cast<Config*>(u); }, &next);
+      SaveConfig();
+      engine_->OnConfigChanged();
+      ReloadWatchers();
+      UpdateRotationTimer();
+      BroadcastSnapshot();
+    } else {
+      BroadcastEvent("error", Json("配置解析失败: " + err));
+    }
+  } else if (name == "reset_defaults") {
+    Config def;
+    def.Normalize();
+    cfg_.Mutate([](Config& c, void* u) { c = *static_cast<Config*>(u); }, &def);
+    SaveConfig();
+    if (engine_) engine_->OnConfigChanged();
+    ReloadWatchers();
+    UpdateRotationTimer();
+    BroadcastSnapshot();
+  } else if (name == "quit_host") {
+    DestroyWindow(hwnd_);
+  } else {
+    ipc_->Send(sid, IpcMake("ack", Json(false)));
+    return;
+  }
+  ipc_->Send(sid, IpcMake("ack", Json(true)));
+}
+
+void HostApp::ImportFiles(const std::string& folderId, const std::vector<std::string>& utf8Files,
+                          const std::string& mode, const std::string& conflict) {
+  Config snap = cfg_.GetSnapshot();
+  std::wstring dir;
+  for (const auto& f : snap.folders)
+    if (f.id == folderId) dir = Utf8ToWide(f.path);
+  if (dir.empty() || utf8Files.empty()) return;
+  EnsureDir(dir);
+  ImportRequest req;
+  req.jobId = "job_" + Hex64(Fnv1a64(std::to_string(NowUnixMs())));
+  req.targetDir = dir;
+  req.mode = mode.empty() ? snap.importDefaultMode : mode;
+  req.conflict = conflict.empty() ? snap.importConflictPolicy : conflict;
+  for (const auto& f : utf8Files) req.files.push_back(Utf8ToWide(f));
+  const std::string jobId = req.jobId;
+  importer_.Start(
+      std::move(req),
+      [this](const std::string& job, int done, int total, const std::wstring& file, bool ok,
+             const std::string& err) {
+        Json p = Json::MakeObject();
+        p.Set("jobId", job);
+        p.Set("done", done);
+        p.Set("total", total);
+        p.Set("file", Narrow(FileNameOf(file)));
+        p.Set("ok", ok);
+        p.Set("error", err);
+        BroadcastEvent("import_progress", p);
+      },
+      [this, folderId](const std::string& job, int okCount, int failed) {
+        Json p = Json::MakeObject();
+        p.Set("jobId", job);
+        p.Set("ok", okCount);
+        p.Set("failed", failed);
+        BroadcastEvent("import_done", p);
+        if (library_) {
+          library_->RescanAsync();  // fallback sweep; the watcher is the primary path
+          library_->OnFileChanged(folderId, {});
+        }
+      });
+  BroadcastEvent("import_started", Json(jobId));
+}
+
+void HostApp::HandleIpc(int sid, const Json& msg) {
+  const std::string type = msg["type"].AsString();
+  if (type == "hello") {
+    ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
+    ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
+    return;
+  }
+  if (type == "ping") {
+    ipc_->Send(sid, IpcMake("pong", Json::MakeObject()));
+    return;
+  }
+  if (type == "patch_config") {
+    std::string err;
+    if (!cfg_.ApplyPatch(msg["payload"]["patches"], &err)) {
+      Json p = Json::MakeObject();
+      p.Set("ok", false);
+      p.Set("error", err);
+      ipc_->Send(sid, IpcMake("ack", p));
+      return;
+    }
+    SaveConfig();
+    const Config snap = cfg_.GetSnapshot();
+    if (snap.autostart) SetAutostartReg(true);
+    else SetAutostartReg(false);
+    if (snap.trayIconEnabled && !tray_.Add(hwnd_, nullptr, L"TWallPaper")) {
+      /* already added is fine */
+    }
+    if (!snap.trayIconEnabled) tray_.Remove();
+    ApplyEnabled(snap.wallpaperEnabled);
+    UpdateRotationTimer();
+    if (engine_) engine_->OnConfigChanged();
+    ReloadWatchers();
+    BroadcastSnapshot();
+    ipc_->Send(sid, IpcMake("ack", Json(true)));
+    return;
+  }
+  if (type == "command") {
+    HandleCommand(sid, msg["payload"]["name"].AsString(), msg["payload"]["args"]);
+    return;
+  }
+}
+
+LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == taskbarCreatedMsg_ && taskbarCreatedMsg_) {
+    LOGI("TaskbarCreated: explorer restarted, remounting");
+    if (cfg_.GetSnapshot().trayIconEnabled) tray_.Add(h, nullptr, L"TWallPaper");
+    PostPack(h, [this] {
+      RemountDesktop();
+      ReloadWatchers();
+    });
+    return 0;
+  }
+  switch (msg) {
+    case WM_APP_RUN: {
+      auto* p = reinterpret_cast<EventPack*>(lp);
+      if (p) {
+        p->fn();
+        delete p;
+      }
+      return 0;
+    }
+    case WM_TIMER:
+      if (wp == kRotationTimerId) ShowNext(false);
+      return 0;
+    case Tray::kCallbackMsg: {
+      const UINT ev = LOWORD(lp);
+      if (ev == NIN_SELECT || ev == WM_LBUTTONUP || ev == NIN_KEYSELECT) {
+        OpenSettings();
+      } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+        POINT pt;
+        GetCursorPos(&pt);
+        tray_.ShowMenu(pt, cfg_.GetSnapshot().wallpaperEnabled, rotationPaused_,
+                       cfg_.GetSnapshot().autostart);
+      }
+      return 0;
+    }
+    case WM_COMMAND: {
+      const UINT id = LOWORD(wp);
+      if (id >= Tray::kMenuBase && id < Tray::kMenuBase + 100) {
+        switch (id - Tray::kMenuBase) {
+          case Tray::kCmdOpenSettings: OpenSettings(); break;
+          case Tray::kCmdToggleWallpaper: {
+            bool on = !cfg_.GetSnapshot().wallpaperEnabled;
+            cfg_.Mutate([](Config& c, void* u) { c.wallpaperEnabled = *static_cast<bool*>(u); },
+                        &on);
+            SaveConfig();
+            ApplyEnabled(on);
+            UpdateRotationTimer();
+            break;
+          }
+          case Tray::kCmdNext: ShowNext(true); break;
+          case Tray::kCmdPauseResume:
+            rotationPaused_ = !rotationPaused_;
+            UpdateRotationTimer();
+            UpdateTrayState();
+            BroadcastEvent("rotation_state", Json(!rotationPaused_));
+            break;
+          case Tray::kCmdAutostart: {
+            bool on = !cfg_.GetSnapshot().autostart;
+            cfg_.Mutate([](Config& c, void* u) { c.autostart = *static_cast<bool*>(u); }, &on);
+            SetAutostartReg(on);
+            SaveConfig();
+            BroadcastSnapshot();
+            break;
+          }
+          case Tray::kCmdExit: DestroyWindow(h); break;
+          default: break;
+        }
+        return 0;
+      }
+      return 0;
+    }
+    case WM_SETTINGCHANGE:
+      if (wp == SPI_SETWORKAREA || (lp && (_wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"ShellState") == 0 ||
+                                           _wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"TraySettings") == 0))) {
+        PostPack(h, [this] {
+          monitors_.Refresh();
+          RemountDesktop();
+        });
+      }
+      return 0;
+    case WM_DISPLAYCHANGE:
+      PostPack(h, [this] {
+        monitors_.Refresh();
+        RemountDesktop();
+        if (engine_) engine_->OnMonitorsChanged();
+      });
+      return 0;
+    case WM_POWERBROADCAST:
+      if (power_) {
+        power_->HandlePowerBroadcast(wp, lp);
+        if (engine_)
+          engine_->SetPaused(power_->shouldPause(),
+                             power_->displayOff() ? "display-off" : "fullscreen/lock");
+      }
+      return TRUE;
+    case WM_WTSSESSION_CHANGE:
+      if (power_) {
+        power_->HandleSessionChange(wp);
+        if (engine_) engine_->SetPaused(power_->shouldPause(), "session-lock");
+      }
+      return 0;
+    case WM_COPYDATA: {
+      auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lp);
+      if (cds && cds->lpData && cds->cbData < 64 * 1024) {
+        std::string text(static_cast<const char*>(cds->lpData), cds->cbData);
+        PostPack(h, [this, text] {
+          Json j;
+          if (!IpcParse(text, j)) return;
+          const std::string name = j["payload"]["name"].AsString();
+          HandleCommand(lastSessionId_, name, j["payload"]["args"]);
+        });
+      }
+      return TRUE;
+    }
+    case WM_ENDSESSION:
+      if (wp) Shutdown();
+      return 0;
+    case WM_CLOSE:
+      DestroyWindow(h);
+      return 0;
+    case WM_DESTROY:
+      Shutdown();
+      PostQuitMessage(0);
+      return 0;
+    default:
+      return DefWindowProcW(h, msg, wp, lp);
+  }
+}
+
+}  // namespace tw

@@ -1,0 +1,391 @@
+#include "engine.h"
+
+#include <mferror.h>
+#include <psapi.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "common/log.h"
+#include "common/paths.h"
+#include "common/util.h"
+
+#pragma comment(lib, "psapi.lib")
+
+namespace tw {
+namespace {
+constexpr int kFrameWaitIdleMs = 1000;
+}
+
+Engine::Engine(Deps deps) : deps_(deps) {
+  wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+Engine::~Engine() { Stop(); }
+
+bool Engine::Start() {
+  if (running_) return true;
+  running_ = true;
+  ResetEvent(stop_);
+  thread_ = std::thread([this] { ThreadMain(); });
+  return true;
+}
+
+void Engine::Stop() {
+  if (!running_) return;
+  running_ = false;
+  SetEvent(stop_);
+  SetEvent(wake_);
+  if (thread_.joinable()) thread_.join();
+  std::lock_guard<std::mutex> lk(stateMu_);
+  CloseMediaLocked();
+  ReleasePrevLocked();
+  if (wake_) CloseHandle(wake_);
+  if (stop_) CloseHandle(stop_);
+  wake_ = stop_ = nullptr;
+}
+
+void Engine::RequestRedraw() {
+  redraw_ = true;
+  if (wake_) SetEvent(wake_);
+}
+
+void Engine::SetEnabled(bool on) {
+  enabled_ = on;
+  if (wake_) SetEvent(wake_);
+}
+
+void Engine::SetPaused(bool paused, const char* reason) {
+  if (paused_ == paused) return;
+  paused_ = paused;
+  {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    pauseReason_ = paused ? (reason ? reason : "paused") : "";
+  }
+  LOGI("engine %s (%s)", paused ? "paused" : "resumed", reason ? reason : "");
+  if (wake_) SetEvent(wake_);
+}
+
+void Engine::ShowItem(const MediaItem& item, bool fade) {
+  {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    pendingItem_ = item;
+    pendingFade_ = fade;
+  }
+  if (wake_) SetEvent(wake_);
+}
+
+void Engine::ShowCurrentOrNext() {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  if (!hasItem_) dirty_ = true;
+  if (isVideo_ && player_) {
+    // Nothing to do: the loop will hit EOS/failure and ask for the next item.
+  }
+}
+
+void Engine::OnConfigChanged() {
+  dirty_ = true;
+  if (wake_) SetEvent(wake_);
+}
+
+void Engine::OnMonitorsChanged() {
+  redraw_ = true;
+  if (wake_) SetEvent(wake_);
+}
+
+void Engine::ReleasePrevLocked() {
+  prevCopy_ = Texture2DRes{};
+  havePrev_ = false;
+}
+
+bool Engine::LoadItemLocked(const MediaItem& item) {
+  const bool fade = pendingFade_;
+  const Config cfgSnap = deps_.cfg->Snapshot();
+  const int fadeMs = cfgSnap.rotation.transition == "fade" ? cfgSnap.rotation.transitionMs : 0;
+  // Keep the last frame for a crossfade.
+  if (isVideo_ && player_) {
+    ID3D11Texture2D* t = nullptr;
+    ID3D11ShaderResourceView* s = nullptr;
+    LONGLONG ts = 0;
+    if (SUCCEEDED(player_->NextFrame(&t, &s, &ts)) && t) CapturePrevLocked(t);
+  } else if (image_.valid()) {
+    CapturePrevLocked(image_.tex.get());
+  }
+
+  CloseMediaLocked();
+  item_ = item;
+  hasItem_ = true;
+  isVideo_ = item.isVideo;
+  decodeMode_ = "none";
+
+  eff_ = deps_.cfg->Resolve(item.folderId, item.id);
+  int capH = QualityCapHeight(eff_.qualityCap);
+  fpsCap_ = cfgSnap.playback.fpsCap;
+  if (lowPower_ && cfgSnap.power.batteryDowngrade) {
+    capH = capH > 0 ? std::min(capH, 720) : 720;
+    fpsCap_ = fpsCap_ > 0 ? std::min(fpsCap_, 30) : 30;
+  }
+
+  if (item.isVideo) {
+    auto p = std::make_unique<VideoPlayer>();
+    std::string err;
+    if (!p->Open(*deps_.d3d, item.path, capH, cfgSnap.playback.hardwareDecode, !eff_.mute,
+                 eff_.mute, eff_.volume, &err)) {
+      LOGE("open failed: %s (%s)", Narrow(item.name).c_str(), err.c_str());
+      lastError_ = err;
+      return false;
+    }
+    hwMode_ = p->hardware();
+    decodeMode_ = p->hardware() ? "hardware" : "software";
+    player_ = std::move(p);
+  } else {
+    std::string err;
+    if (!deps_.d3d->LoadImage(item.path, image_, &err)) {
+      LOGE("image load failed: %s (%s)", Narrow(item.name).c_str(), err.c_str());
+      lastError_ = err;
+      return false;
+    }
+  }
+  dirty_ = true;
+  fade_ = fade && havePrev_ ? 0.0f : 1.0f;
+  fadeStartMs_ = NowUnixMs();
+  fadeMs_ = fade ? fadeMs : 0;
+  LOGI("engine item: %s (%s)", Narrow(item.name).c_str(), decodeMode_.c_str());
+  return true;
+}
+
+void Engine::CloseMediaLocked() {
+  if (player_) {
+    player_->Close();
+    player_.reset();
+  }
+  image_ = Texture2DRes{};
+  decodeMode_ = "none";
+  lastPresentHns_ = 0;
+}
+
+void Engine::CapturePrevLocked(ID3D11Texture2D* src) {
+  if (!src || !deps_.d3d) return;
+  D3D11_TEXTURE2D_DESC d{};
+  src->GetDesc(&d);
+  if (!prevCopy_.tex || prevCopy_.width != d.Width || prevCopy_.height != d.Height) {
+    D3D11_TEXTURE2D_DESC nd = d;
+    nd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    nd.Usage = D3D11_USAGE_DEFAULT;
+    nd.CPUAccessFlags = 0;
+    nd.MiscFlags = 0;
+    prevCopy_ = Texture2DRes{};
+    if (FAILED(deps_.d3d->dev()->CreateTexture2D(&nd, nullptr, prevCopy_.tex.put()))) return;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    if (FAILED(deps_.d3d->dev()->CreateShaderResourceView(prevCopy_.tex.get(), &sd,
+                                                          prevCopy_.srv.put())))
+      return;
+    prevCopy_.width = d.Width;
+    prevCopy_.height = d.Height;
+  }
+  deps_.d3d->ctx()->CopyResource(prevCopy_.tex.get(), src);
+  havePrev_ = true;
+}
+
+void Engine::DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, float alpha) {
+  if (!srv || !deps_.mounter->mounted()) return;
+  const Effective& eff = eff_;
+  DrawParams p;
+  for (auto& win : deps_.mounter->windows()) {
+    if (!win.rtv()) continue;
+    D3dDevice::ComputeUv(eff.fitMode, win.width(), win.height(), w, h, p);
+    p.alpha = 1.0f;
+    if (havePrev_ && prevCopy_.valid()) {
+      deps_.d3d->DrawQuad(win.rtv(), win.width(), win.height(), prevCopy_.srv.get(), p, true);
+    }
+    p.alpha = alpha;
+    deps_.d3d->DrawQuad(win.rtv(), win.width(), win.height(), srv, p, !havePrev_);
+    win.Present(true);
+  }
+  ++presentedFrames_;
+}
+
+void Engine::DrawOnceLocked() {
+  if (!hasItem_) return;
+  if (isVideo_) return;
+  if (!image_.valid()) return;
+  float alpha = 1.0f;
+  if (fadeMs_ > 0) {
+    int64_t dt = NowUnixMs() - fadeStartMs_;
+    alpha = std::clamp((float)dt / (float)fadeMs_, 0.0f, 1.0f);
+    fade_ = alpha;
+    if (alpha >= 1.0f) fadeMs_ = 0;
+  }
+  DrawFrameLocked(image_.srv.get(), image_.width, image_.height, alpha);
+}
+
+void Engine::TickVideoLocked() {
+  if (!player_) return;
+  ID3D11Texture2D* tex = nullptr;
+  ID3D11ShaderResourceView* srv = nullptr;
+  LONGLONG ts = 0;
+  HRESULT hr = player_->NextFrame(&tex, &srv, &ts);
+  if (hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE || (player_ && player_->protectedContent())) {
+    LOGW("protected content rejected: %s", Narrow(item_.name).c_str());
+    lastError_ = "不支持的视频（受保护内容）";
+    needsNext_ = true;
+    if (deps_.onNeedsNext) deps_.onNeedsNext();
+    return;
+  }
+  if (FAILED(hr) || !srv) {
+    LOGW("decode failed 0x%08lx for %s", (unsigned long)hr, Narrow(item_.name).c_str());
+    lastError_ = "解码失败";
+    needsNext_ = true;
+    if (deps_.onNeedsNext) deps_.onNeedsNext();
+    return;
+  }
+  const int fpsCap = fpsCap_;
+  if (fpsCap > 0 && lastPresentHns_ > 0) {
+    const LONGLONG interval = 10000000ll / fpsCap;
+    if (ts - lastPresentHns_ < interval - 1000) return;  // drop, keep playing
+  }
+  player_->WaitFrame(ts, eff_.playbackRate > 0 ? eff_.playbackRate : 1.0);
+  lastPresentHns_ = ts;
+
+  float alpha = 1.0f;
+  if (fadeMs_ > 0) {
+    int64_t dt = NowUnixMs() - fadeStartMs_;
+    alpha = std::clamp((float)dt / (float)fadeMs_, 0.0f, 1.0f);
+    if (alpha >= 1.0f) {
+      fadeMs_ = 0;
+      ReleasePrevLocked();
+    }
+  } else if (havePrev_) {
+    ReleasePrevLocked();
+  }
+  DrawFrameLocked(srv, player_->width(), player_->height(), alpha);
+}
+
+void Engine::SetLowPower(bool on) {
+  if (lowPower_.exchange(on) != on) OnConfigChanged();
+}
+
+bool Engine::TakeNeedsNext() { return needsNext_.exchange(false); }
+
+std::string Engine::TakeError() {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  std::string e = lastError_;
+  lastError_.clear();
+  return e;
+}
+
+void Engine::ThreadMain() {
+  SetThreadDescription(GetCurrentThread(), L"TWallPaper.Render");
+  for (;;) {
+    if (!running_) break;
+    bool hasPending = false;
+    {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      if (pendingItem_) {
+        if (!LoadItemLocked(*pendingItem_)) needsNext_ = true;
+        pendingItem_.reset();
+        hasPending = true;
+      }
+    }
+    if (hasPending) continue;
+
+    if (!enabled_) {
+      if (deps_.mounter->mounted()) deps_.mounter->Unmount();
+      std::lock_guard<std::mutex> lk(stateMu_);
+      CloseMediaLocked();
+      ReleasePrevLocked();
+      hasItem_ = false;
+      WaitForSingleObject(wake_, INFINITE);
+      continue;
+    }
+    if (!deps_.mounter->mounted()) {
+      WaitForSingleObject(wake_, 500);
+      continue;
+    }
+    if (paused_) {
+      WaitForSingleObject(wake_, 250);
+      continue;
+    }
+    if (!hasItem_ && !needsNext_) {
+      WaitForSingleObject(wake_, kFrameWaitIdleMs);
+      continue;
+    }
+    if (isVideo_ && player_) {
+      TickVideoLocked();
+      continue;
+    }
+    if (!isVideo_ && hasItem_) {
+      if (dirty_ || redraw_) {
+        DrawOnceLocked();
+        dirty_ = false;
+        redraw_ = false;
+      }
+      const DWORD waitMs = fadeMs_ > 0 ? 8 : INFINITE;
+      WaitForSingleObject(wake_, waitMs);
+      continue;
+    }
+    WaitForSingleObject(wake_, kFrameWaitIdleMs);
+  }
+}
+
+Engine::Status Engine::GetStatus() const {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  Status s = cached_;
+  s.enabled = enabled_;
+  s.paused = paused_;
+  s.hasItem = hasItem_;
+  s.isVideo = isVideo_;
+  s.decodeMode = decodeMode_;
+  s.topology = TopologyName(deps_.mounter->topology());
+  s.mountLevel = MountLevelName(deps_.mounter->level());
+  s.itemName = Narrow(item_.name);
+  s.error = lastError_;
+  s.hwDecode = hwMode_;
+  s.cpuPct = cpuPct_;
+  return s;
+}
+
+void Engine::PollProcessStats() {
+  FILETIME c, e, k, u;
+  if (!GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return;
+  ULARGE_INTEGER kk, uu;
+  kk.LowPart = k.dwLowDateTime;
+  kk.HighPart = k.dwHighDateTime;
+  uu.LowPart = u.dwLowDateTime;
+  uu.HighPart = u.dwHighDateTime;
+  ULONGLONG total = kk.QuadPart + uu.QuadPart;
+  int64_t now = NowUnixMs();
+  if (lastCpuSampleMs_ && now > lastCpuSampleMs_) {
+    double dt = (double)(now - lastCpuSampleMs_) * 10000.0;  // ms -> 100ns
+    cpuPct_ = 100.0 * (double)(total - lastCpu100ns_) / dt;
+  }
+  lastCpu100ns_ = total;
+  lastCpuSampleMs_ = now;
+
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  size_t ws = 0;
+  if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)))
+    ws = pmc.WorkingSetSize;
+  DWORD handles = 0;
+  GetProcessHandleCount(GetCurrentProcess(), &handles);
+
+  int64_t nowMs = NowUnixMs();
+  if (fpsWindowStart_ == 0) fpsWindowStart_ = nowMs;
+  if (nowMs - fpsWindowStart_ >= 1000) {
+    measuredFps_ = presentedFrames_;
+    presentedFrames_ = 0;
+    fpsWindowStart_ = nowMs;
+  }
+
+  std::lock_guard<std::mutex> lk(stateMu_);
+  cached_.workingSetMb = ws / (1024 * 1024);
+  cached_.handles = (int)handles;
+  cached_.fps = measuredFps_;
+  cached_.cpuPct = cpuPct_;
+}
+
+}  // namespace tw

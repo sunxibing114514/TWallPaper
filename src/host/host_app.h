@@ -1,0 +1,86 @@
+#pragma once
+#include <windows.h>
+
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/config.h"
+#include "common/json.h"
+#include "desktop/monitors.h"
+#include "desktop/mounter.h"
+#include "engine.h"
+#include "ipc_server.h"
+#include "library/importer.h"
+#include "library/library.h"
+#include "library/watcher.h"
+#include "media/video.h"
+#include "playlist.h"
+#include "power.h"
+#include "render/d3d.h"
+#include "ui/tray.h"
+
+namespace tw {
+
+class HostApp {
+ public:
+  HostApp() = default;
+  ~HostApp();
+  int Run(HINSTANCE inst);
+
+ private:
+  static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+  LRESULT Handle(HWND, UINT, WPARAM, LPARAM);
+
+  bool Init();
+  void Shutdown();
+  bool MountDesktop();
+  void RemountDesktop();
+  void StartWatching();
+  void StopWatching();
+  void ReloadWatchers();
+  void ShowNext(bool userInitiated);
+  void ShowItemById(const std::string& id, bool fade);
+  void OpenSettings();
+  void SetAutostartReg(bool on);
+  void UpdateRotationTimer();
+  void UpdateTrayState();
+  void ApplyEnabled(bool on);
+  void RebuildPlaylist();
+  void BroadcastSnapshot();
+  void BroadcastEvent(const char* kind, const Json& data);
+  Json BuildSnapshot();
+  Json BuildWelcome();
+  void HandleIpc(int sessionId, const Json& msg);
+  void HandleCommand(int sessionId, const std::string& name, const Json& args);
+  void SaveConfig();
+  void PostEvent(std::function<void()> fn);
+  void ImportFiles(const std::string& folderId, const std::vector<std::string>& utf8Files,
+                   const std::string& mode, const std::string& conflict);
+
+  HINSTANCE inst_ = nullptr;
+  HWND hwnd_ = nullptr;
+  UINT taskbarCreatedMsg_ = 0;
+  bool shuttingDown_ = false;
+
+  ConfigStore cfg_;
+  D3dDevice d3d_;
+  MonitorSet monitors_;
+  WallMounter mounter_;
+  std::unique_ptr<Library> library_;
+  std::unique_ptr<Engine> engine_;
+  std::unique_ptr<IpcServer> ipc_;
+  std::unique_ptr<PowerMonitor> power_;
+  Importer importer_;
+  Playlist playlist_;
+  Tray tray_;
+  std::vector<std::unique_ptr<FolderWatcher>> watchers_;
+  MediaCaps caps_;
+  bool rotationPaused_ = false;
+  std::string currentId_;
+  UINT_PTR rotationTimer_ = 0;
+  int lastSessionId_ = 0;
+};
+
+}  // namespace tw

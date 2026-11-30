@@ -1,0 +1,70 @@
+#include "tray.h"
+
+#include <shellapi.h>
+
+#include "common/log.h"
+#include "common/util.h"
+
+namespace tw {
+namespace {
+constexpr UINT kMenuId = Tray::kMenuBase;
+constexpr GUID kTrayGuid = {0x6f2a1b30, 0x4c1e, 0x4c8a, {0x9b, 0x3d, 0x6b, 0x2c, 0x11, 0x9e, 0x77, 0x01}};
+}  // namespace
+
+bool Tray::Add(HWND owner, HICON icon, const std::wstring& tip) {
+  nid_ = {};
+  nid_.cbSize = sizeof(nid_);
+  nid_.hWnd = owner;
+  nid_.uID = 1;
+  nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP | NIF_GUID;
+  nid_.uCallbackMessage = kCallbackMsg;
+  nid_.hIcon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
+  wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
+  nid_.guidItem = kTrayGuid;
+  added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+  if (added_) {
+    nid_.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &nid_);
+  }
+  return added_;
+}
+
+void Tray::Remove() {
+  if (!added_) return;
+  Shell_NotifyIconW(NIM_DELETE, &nid_);
+  added_ = false;
+}
+
+void Tray::SetTip(const std::wstring& tip) {
+  if (!added_) return;
+  wcsncpy_s(nid_.szTip, tip.c_str(), _TRUNCATE);
+  Shell_NotifyIconW(NIM_MODIFY, &nid_);
+}
+
+void Tray::ShowMenu(POINT pt, bool wallpaperOn, bool rotationPaused, bool autostart) {
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  auto item = [&](UINT id, const wchar_t* text, bool checked, bool enabled = true) {
+    UINT flags = MF_STRING;
+    if (checked) flags |= MF_CHECKED;
+    if (!enabled) flags |= MF_GRAYED;
+    AppendMenuW(menu, flags, kMenuId + id, text);
+  };
+  item(kCmdToggleWallpaper, wallpaperOn ? L"关闭壁纸" : L"开启壁纸", wallpaperOn);
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  item(kCmdPauseResume, rotationPaused ? L"继续轮播" : L"暂停轮播", rotationPaused);
+  item(kCmdNext, L"下一张", false, wallpaperOn);
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  item(kCmdOpenSettings, L"打开设置", false);
+  item(kCmdAutostart, L"开机自启", autostart);
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  item(kCmdExit, L"退出", false);
+
+  SetForegroundWindow(nid_.hWnd);  // required so the menu closes on outside click
+  TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, nid_.hWnd,
+                   nullptr);
+  PostMessageW(nid_.hWnd, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+}
+
+}  // namespace tw

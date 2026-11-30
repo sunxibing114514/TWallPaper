@@ -1,0 +1,351 @@
+#include "mounter.h"
+
+#include <shobjidl.h>
+
+#include <algorithm>
+
+#include "common/log.h"
+#include "common/paths.h"
+#include "common/util.h"
+
+#pragma comment(lib, "dcomp.lib")
+
+namespace tw {
+namespace {
+
+constexpr wchar_t kWallClass[] = L"TWallPaperWall";
+
+bool EnsureClass() {
+  static bool registered = false;
+  if (registered) return true;
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.style = 0;
+  wc.lpfnWndProc = WallWindow::WndProc;
+  wc.hInstance = GetModuleHandleW(nullptr);
+  wc.hCursor = nullptr;
+  wc.hbrBackground = nullptr;
+  wc.lpszClassName = kWallClass;
+  if (!RegisterClassExW(&wc)) {
+    if (GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+  }
+  registered = true;
+  return true;
+}
+
+}  // namespace
+
+const char* MountLevelName(MountLevel l) {
+  switch (l) {
+    case MountLevel::RaisedBlt: return "L0 Raised/Blt";
+    case MountLevel::RaisedFlip: return "L1 Raised/Flip";
+    case MountLevel::RaisedDComp: return "L2 Raised/DComp";
+    case MountLevel::Classic: return "L3 Classic/WorkerW";
+    case MountLevel::Static: return "L4 StaticFallback";
+    case MountLevel::Solid: return "L5 SolidFallback";
+    default: return "None";
+  }
+}
+
+bool IsDynamicLevel(MountLevel l) {
+  return l == MountLevel::RaisedBlt || l == MountLevel::RaisedFlip ||
+         l == MountLevel::RaisedDComp || l == MountLevel::Classic;
+}
+
+LRESULT CALLBACK WallWindow::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_ERASEBKGND:
+      return 1;  // never let GDI paint over the swapchain
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;  // clicks belong to the desktop/DefView below
+    default:
+      return DefWindowProcW(h, msg, wp, lp);
+  }
+}
+
+bool WallWindow::Create(const MonitorInfo& m, bool layered, bool nodirBit) {
+  if (!EnsureClass()) return false;
+  mon_ = m;
+  w_ = (UINT)(m.rect.right - m.rect.left);
+  h_ = (UINT)(m.rect.bottom - m.rect.top);
+  DWORD ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+  if (layered) ex |= WS_EX_LAYERED;
+  if (nodirBit) ex |= WS_EX_NOREDIRECTIONBITMAP;
+  hwnd_ = CreateWindowExW(ex, kWallClass, L"", WS_POPUP, m.rect.left, m.rect.top, (int)w_, (int)h_,
+                          nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+  if (!hwnd_) {
+    LOGE("CreateWindowEx(wall) failed %lu", GetLastError());
+    return false;
+  }
+  if (layered) {
+    // Must be applied while hidden: toggling WS_EX_LAYERED while visible bakes the current
+    // frame into the desktop composition and leaves a permanent ghost.
+    SetLayeredWindowAttributes(hwnd_, 0, 0xFF, LWA_ALPHA);
+  }
+  return true;
+}
+
+bool WallWindow::Attach(HWND parent, HWND insertAfter) {
+  if (!hwnd_ || !parent) return false;
+  // Style first, then reparent: doing it the other way round leaves a half-mounted window.
+  LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+  style &= ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME);
+  style |= WS_CHILD | WS_VISIBLE;
+  SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
+  if (SetParent(hwnd_, parent) == nullptr && GetLastError() != 0) {
+    LOGE("SetParent failed %lu", GetLastError());
+    return false;
+  }
+  // Convert the monitor rect from screen space to parent-client space.
+  RECT r = mon_.rect;
+  MapWindowPoints(HWND_DESKTOP, parent, reinterpret_cast<POINT*>(&r), 2);
+  SetWindowPos(hwnd_, insertAfter ? insertAfter : HWND_BOTTOM, r.left, r.top, (int)w_, (int)h_,
+               SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+  return GetParent(hwnd_) == parent;
+}
+
+bool WallWindow::CreateSwapchain(D3dDevice& d3d, bool flip) {
+  ComPtr<IDXGIFactory2> factory;
+  ComPtr<IDXGIAdapter> adapter;
+  d3d.dxgi()->GetAdapter(adapter.put());
+  if (!adapter) return false;
+  if (FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), factory.put_void()))) return false;
+
+  DXGI_SWAP_CHAIN_DESC1 d{};
+  d.Width = w_;
+  d.Height = h_;
+  d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  d.SampleDesc.Count = 1;
+  d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  d.BufferCount = 2;
+  d.Scaling = DXGI_SCALING_STRETCH;
+  d.SwapEffect = flip ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL : DXGI_SWAP_EFFECT_DISCARD;
+  // Constant-alpha layered windows must use IGNORE; per-pixel alpha is never used here.
+  d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+  HRESULT hr = factory->CreateSwapChainForHwnd(d3d.dev(), hwnd_, &d, nullptr, nullptr, swap_.put());
+  if (FAILED(hr)) {
+    LOGW("CreateSwapChainForHwnd(flip=%d) failed 0x%08lx", flip ? 1 : 0, (unsigned long)hr);
+    return false;
+  }
+  factory->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
+  return AcquireBackbuffer(d3d);
+}
+
+bool WallWindow::AcquireBackbuffer(D3dDevice& d3d) {
+  bb_.reset();
+  rtv_.reset();
+  if (!swap_) return false;
+  if (FAILED(swap_->GetBuffer(0, __uuidof(ID3D11Texture2D), bb_.put_void()))) return false;
+  if (FAILED(d3d.dev()->CreateRenderTargetView(bb_.get(), nullptr, rtv_.put()))) return false;
+  return true;
+}
+
+bool WallWindow::CreateDComp(D3dDevice& d3d) {
+  if (FAILED(DCompositionCreateDevice(d3d.dxgi(), __uuidof(IDCompositionDevice),
+                                      dcompDevice_.put_void())))
+    return false;
+  if (FAILED(dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, dcompTarget_.put()))) return false;
+  if (FAILED(dcompDevice_->CreateVisual(dcompVisual_.put()))) return false;
+  if (FAILED(dcompVisual_->SetContent(swap_.get()))) return false;
+  if (FAILED(dcompTarget_->SetRoot(dcompVisual_.get()))) return false;
+  return SUCCEEDED(dcompDevice_->Commit());
+}
+
+bool WallWindow::Present(bool vsync) {
+  if (!swap_) return false;
+  HRESULT hr = swap_->Present(vsync ? 1 : 0, 0);
+  if (hr == DXGI_STATUS_OCCLUDED) return true;
+  return SUCCEEDED(hr);
+}
+
+bool WallWindow::TestFirstFrame(D3dDevice& d3d) {
+  if (!rtv_ || !d3d.ctx()) return false;
+  const float c[4] = {0.02f, 0.02f, 0.03f, 1.0f};
+  d3d.ctx()->ClearRenderTargetView(rtv_.get(), c);
+  d3d.ctx()->Flush();
+  return Present(true);
+}
+
+void WallWindow::Destroy() {
+  dcompVisual_.reset();
+  dcompTarget_.reset();
+  dcompDevice_.reset();
+  rtv_.reset();
+  bb_.reset();
+  swap_.reset();
+  if (hwnd_) {
+    SetParent(hwnd_, nullptr);
+    DestroyWindow(hwnd_);
+    hwnd_ = nullptr;
+  }
+}
+
+bool WallMounter::BuildWindows(D3dDevice& d3d, const std::vector<MonitorInfo>& monitors, bool layered,
+                               bool nodirBit, bool flip, bool dcomp, HWND parent,
+                               HWND insertAfter, std::string* err) {
+  windows_.clear();
+  windows_.resize(monitors.size());
+  for (size_t i = 0; i < monitors.size(); ++i) {
+    auto& w = windows_[i];
+    if (!w.Create(monitors[i], layered, nodirBit) || !w.Attach(parent, insertAfter)) {
+      if (err) *err = "window create/attach failed";
+      windows_.clear();
+      return false;
+    }
+    if (!w.CreateSwapchain(d3d, flip)) {
+      if (err) *err = "swapchain creation failed";
+      windows_.clear();
+      return false;
+    }
+    if (dcomp && !w.CreateDComp(d3d)) {
+      if (err) *err = "DirectComposition init failed";
+      windows_.clear();
+      return false;
+    }
+    if (!w.TestFirstFrame(d3d)) {
+      if (err) *err = "first Present failed";
+      windows_.clear();
+      return false;
+    }
+  }
+  return !windows_.empty();
+}
+
+bool WallMounter::MountRaised(D3dDevice& d3d, bool flip, bool dcomp, HWND parent, HWND insertAfter,
+                              std::string* err) {
+  if (!BuildWindows(d3d, monitors_, true, dcomp /* nodir only for the DComp variant */, flip, dcomp,
+                    parent, insertAfter, err)) {
+    return false;
+  }
+  parent_ = parent;
+  return true;
+}
+
+bool WallMounter::Mount(D3dDevice& d3d, const std::vector<MonitorInfo>& monitors, std::string* err) {
+  Unmount();
+  monitors_ = monitors;
+  probe_ = ProbeTopology();
+  topo_ = probe_.topo;
+  if (monitors_.empty()) {
+    if (err) *err = "no monitors";
+    return false;
+  }
+  if (!probe_.progman) {
+    if (err) *err = "Progman not found (explorer not running?)";
+    return false;
+  }
+
+  if (topo_ == Topology::Raised) {
+    if (startLevel_ <= 0 && MountRaised(d3d, false, false, probe_.progman, probe_.defView, err)) {
+      level_ = MountLevel::RaisedBlt;
+      LOGI("mounted: %s", MountLevelName(level_));
+      return true;
+    }
+    if (startLevel_ <= 1 && MountRaised(d3d, true, false, probe_.progman, probe_.defView, err)) {
+      level_ = MountLevel::RaisedFlip;
+      LOGI("mounted: %s", MountLevelName(level_));
+      return true;
+    }
+    if (startLevel_ <= 2 && MountRaised(d3d, true, true, probe_.progman, probe_.defView, err)) {
+      level_ = MountLevel::RaisedDComp;
+      LOGI("mounted: %s", MountLevelName(level_));
+      return true;
+    }
+    LOGW("all Raised variants failed, degrading to Classic chain");
+  }
+  if (startLevel_ <= 4 && MountClassic(d3d, monitors_, err)) {
+    level_ = MountLevel::Classic;
+    LOGI("mounted: %s", MountLevelName(level_));
+    return true;
+  }
+  level_ = MountLevel::None;
+  return false;
+}
+
+bool WallMounter::MountClassic(D3dDevice& d3d, const std::vector<MonitorInfo>& monitors,
+                               std::string* err) {
+  HWND progman = probe_.progman ? probe_.progman : FindWindowW(L"Progman", nullptr);
+  if (!progman) {
+    if (err) *err = "Progman missing";
+    return false;
+  }
+  NudgeProgman(progman);
+  TopologyProbe p = ProbeTopology();
+
+  std::vector<HWND> candidates;
+  if (p.wallpaperWorker) candidates.push_back(p.wallpaperWorker);
+  HWND workerChild = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+  while (workerChild && !IsExplorerWindow(workerChild))
+    workerChild = FindWindowExW(progman, workerChild, L"WorkerW", nullptr);
+  if (workerChild) candidates.push_back(workerChild);
+  candidates.push_back(progman);  // last resort; verified visually by the caller
+
+  for (HWND cand : candidates) {
+    if (!BuildWindows(d3d, monitors, false, false, false, false, cand, HWND_BOTTOM, err)) continue;
+    // Verify: ours must be a visible child that actually covers its monitor.
+    bool ok = true;
+    for (auto& w : windows_) {
+      if (!IsWindowVisible(w.hwnd()) || GetParent(w.hwnd()) != cand) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      parent_ = cand;
+      LOGI("classic attach ok, parent=%p (%s)", (void*)cand,
+           cand == progman ? "Progman fallback" : "WorkerW");
+      return true;
+    }
+    windows_.clear();
+  }
+  if (err) *err = "no usable WorkerW candidate";
+  return false;
+}
+
+void WallMounter::Unmount() {
+  windows_.clear();
+  level_ = MountLevel::None;
+  parent_ = nullptr;
+}
+
+bool WallMounter::ParentAlive() const {
+  if (!IsDynamicLevel(level_)) return false;
+  if (!parent_ || !IsWindow(parent_)) return false;
+  for (const auto& w : windows_)
+    if (!w.hwnd() || GetParent(w.hwnd()) != parent_) return false;
+  return true;
+}
+
+void WallMounter::Escalate() {
+  startLevel_ = std::min(6, startLevel_ + 1);
+  LOGW("mount escalate -> startLevel=%d", startLevel_);
+}
+
+bool WallMounter::ApplyStaticFallback(const std::wstring& imageUtf16, std::string* err) {
+  ComPtr<IDesktopWallpaper> dw;
+  if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL,
+                              IID_PPV_ARGS(dw.put())))) {
+    if (err) *err = "IDesktopWallpaper unavailable";
+    return false;
+  }
+  HRESULT hr = dw->SetWallpaper(nullptr, imageUtf16.c_str());
+  if (FAILED(hr)) {
+    if (err) *err = "SetWallpaper failed";
+    return false;
+  }
+  level_ = MountLevel::Static;
+  LOGI("static fallback applied");
+  return true;
+}
+
+void WallMounter::ApplySolidFallback(COLORREF rgb) {
+  ComPtr<IDesktopWallpaper> dw;
+  if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL,
+                                 IID_PPV_ARGS(dw.put())))) {
+    dw->SetWallpaper(nullptr, L"");
+    dw->SetBackgroundColor(RGB(GetRValue(rgb), GetGValue(rgb), GetBValue(rgb)));
+  }
+  level_ = MountLevel::Solid;
+}
+
+}  // namespace tw

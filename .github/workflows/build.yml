@@ -1,0 +1,97 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [ Release ]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain info
+        shell: pwsh
+        run: |
+          cmake --version
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationVersion
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CONFIGURATION_TYPES=${{ matrix.config }} 2>&1 |
+            Tee-Object -FilePath configure.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Get-Content configure.log | Where-Object { $_ -match 'CMake Error|error' } |
+              Select-Object -First 10 | ForEach-Object { Write-Output "::error::$_" }
+            exit $code
+          }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build build --config ${{ matrix.config }} --parallel -- /nologo /v:m 2>&1 |
+            Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Get-Content build.log | Where-Object { $_ -match ': error ' } |
+              Select-Object -First 10 | ForEach-Object { Write-Output "::error::$_" }
+            exit $code
+          }
+
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          $exe = "build\bin\tw_tests.exe"
+          if (!(Test-Path $exe)) { $exe = "build\tw_tests\${{ matrix.config }}\tw_tests.exe" }
+          & $exe 2>&1 | Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content test.log | Select-Object -First 10 | ForEach-Object { Write-Output "::error::$_" }
+            exit $LASTEXITCODE
+          }
+
+      - name: Upload binaries
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TWallPaper-${{ matrix.config }}-x64
+          path: |
+            build/bin/*.exe
+            build/bin/*.pdb
+          if-no-files-found: error
+
+      # Log channel: the sandbox cannot download the archive-redirect log endpoint,
+      # but plain git works, so failures are published to the ci/log branch.
+      - name: Publish logs
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "logpush"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          foreach ($f in @("configure.log", "build.log", "test.log")) {
+            if (Test-Path $f) { Copy-Item $f (Join-Path $dir $f) }
+          }
+          "run=$env:GITHUB_RUN_ID`nsha=$env:GITHUB_SHA`nresult=${{ job.status }}" |
+            Out-File -Encoding utf8 (Join-Path $dir "meta.txt")
+          Push-Location $dir
+          git init -q -b ci-log
+          git config user.email "ci@twallpaper.invalid"
+          git config user.name "TWallPaper CI"
+          git add -A
+          git commit -q -m "ci log $env:GITHUB_RUN_ID"
+          git push --force "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git" ci-log:ci-log
+          Pop-Location

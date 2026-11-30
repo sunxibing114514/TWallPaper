@@ -1,0 +1,125 @@
+#pragma once
+#include <windows.h>
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common/config.h"
+#include "desktop/monitors.h"
+#include "desktop/mounter.h"
+#include "library/library.h"
+#include "media/video.h"
+#include "render/d3d.h"
+
+namespace tw {
+
+// Owns the render thread: decodes, composes, presents, fades, idles.
+class Engine {
+ public:
+  struct Deps {
+    ConfigStore* cfg = nullptr;
+    D3dDevice* d3d = nullptr;
+    WallMounter* mounter = nullptr;
+    MonitorSet* monitors = nullptr;
+    Library* library = nullptr;
+    std::function<void()> onNeedsNext;
+  };
+
+  struct Status {
+    bool enabled = true;
+    bool paused = false;
+    bool hasItem = false;
+    bool isVideo = false;
+    bool hwDecode = false;
+    std::string decodeMode = "none";  // none|hardware|software
+    std::string topology = "Unknown";
+    std::string mountLevel = "None";
+    std::string itemName;
+    std::string error;
+    int fps = 0;
+    double cpuPct = 0.0;
+    size_t workingSetMb = 0;
+    int handles = 0;
+  };
+
+  explicit Engine(Deps deps);
+  ~Engine();
+
+  bool Start();
+  void Stop();
+
+  void SetEnabled(bool on);
+  bool enabled() const { return enabled_; }
+  void SetPaused(bool paused, const char* reason);
+  bool paused() const { return paused_; }
+  void SetLowPower(bool on);
+
+  void ShowItem(const MediaItem& item, bool fade);
+  void RequestRedraw();
+  void OnConfigChanged();
+  void OnMonitorsChanged();
+  // True once when the current item must be replaced (decode failure / protected content).
+  bool TakeNeedsNext();
+  std::string TakeError();
+
+  Status GetStatus() const;
+  void PollProcessStats();
+
+ private:
+  void ThreadMain();
+  bool LoadItemLocked(const MediaItem& item);
+  void CloseMediaLocked();
+  void CapturePrevLocked(ID3D11Texture2D* src);
+  void ReleasePrevLocked();
+  void DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, float alpha);
+  void DrawOnceLocked();
+  void TickVideoLocked();
+
+  Deps deps_;
+  std::thread thread_;
+  HANDLE wake_ = nullptr;
+  HANDLE stop_ = nullptr;
+  std::atomic<bool> running_{false};
+  std::atomic<bool> enabled_{true};
+  std::atomic<bool> paused_{false};
+  std::atomic<bool> dirty_{true};
+  std::atomic<bool> redraw_{false};
+  std::atomic<bool> lowPower_{false};
+  std::atomic<bool> needsNext_{false};
+
+  mutable std::mutex stateMu_;
+  std::optional<MediaItem> pendingItem_;
+  bool pendingFade_ = true;
+  MediaItem item_;
+  bool hasItem_ = false;
+  bool isVideo_ = false;
+  bool hwMode_ = false;
+  std::unique_ptr<VideoPlayer> player_;
+  Texture2DRes image_;
+  Texture2DRes prevCopy_;
+  bool havePrev_ = false;
+  float fade_ = 1.0f;
+  int64_t fadeStartMs_ = 0;
+  int fadeMs_ = 0;
+  std::string decodeMode_ = "none";
+  std::string lastError_;
+  Effective eff_;
+  int fpsCap_ = 0;
+  int presentedFrames_ = 0;
+  int measuredFps_ = 0;
+  int64_t fpsWindowStart_ = 0;
+  LONGLONG lastPresentHns_ = 0;
+  std::string pauseReason_;
+  Status cached_;
+
+  ULONGLONG lastCpu100ns_ = 0;
+  int64_t lastCpuSampleMs_ = 0;
+  double cpuPct_ = 0.0;
+};
+
+}  // namespace tw

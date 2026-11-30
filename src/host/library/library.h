@@ -1,0 +1,81 @@
+#pragma once
+#include <windows.h>
+
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common/config.h"
+
+namespace tw {
+
+struct MediaItem {
+  std::string id;
+  std::string folderId;
+  std::wstring path;
+  std::wstring name;
+  bool isVideo = false;
+  bool enabled = true;
+  bool missing = false;
+  bool unsupported = false;
+  uint64_t size = 0;
+  FILETIME mtime{};
+};
+
+enum class FolderState { Ok = 0, Missing, Unreachable };
+const char* FolderStateName(FolderState s);
+
+struct FolderStatus {
+  std::string id;
+  FolderState state = FolderState::Ok;
+  size_t items = 0;
+};
+
+class Library {
+ public:
+  using Notify = std::function<void(const std::string& kind)>;
+
+  Library(ConfigStore& cfg, Notify notify);
+  ~Library();
+
+  void Start();
+  void Stop();
+  void RescanAsync();                            // full rescan (all enabled folders)
+  void RescanFolderAsync(const std::string& id);  // one folder
+  void OnFileChanged(const std::string& folderId, const std::vector<std::wstring>& paths);
+  void MarkFolderState(const std::string& folderId, FolderState st);
+
+  std::vector<MediaItem> Snapshot() const;
+  std::vector<FolderStatus> FolderStatuses() const;
+  bool Find(const std::string& id, MediaItem* out) const;
+  size_t Count() const;
+
+  std::wstring ThumbPathFor(const MediaItem&) const;
+  bool HasThumb(const MediaItem&) const;
+  void RequestThumb(const MediaItem& it);
+  void PruneThumbCache();
+
+  static std::string DominantColor(const std::wstring& imagePath);
+
+ private:
+  void WorkerLoop();
+  void ScanFolder(const FolderCfg& f);
+  void GenerateThumb(const MediaItem& it);
+  void ApplyConfigItems();
+  void PushTask(std::function<void()> task);
+
+  ConfigStore& cfg_;
+  Notify notify_;
+  mutable std::mutex mu_;
+  std::vector<MediaItem> items_;
+  std::vector<FolderStatus> statuses_;
+  std::vector<std::function<void()>> tasks_;
+  std::thread worker_;
+  HANDLE wake_ = nullptr;
+  HANDLE stop_ = nullptr;
+  bool running_ = false;
+};
+
+}  // namespace tw

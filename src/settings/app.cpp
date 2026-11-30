@@ -1,0 +1,595 @@
+#include "app.h"
+
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+
+#include "common/config.h"
+#include "common/ipc.h"
+#include "common/log.h"
+#include "common/util.h"
+#include "common/win_version.h"
+
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+
+namespace tw {
+namespace {
+
+constexpr wchar_t kClass[] = L"TWallPaperSettings";
+constexpr UINT WM_APP_IPC = WM_APP + 60;
+constexpr UINT_PTR kAnimTimer = 1;
+constexpr float kRailW = 236.0f;
+constexpr float kTopH = 64.0f;
+constexpr float kPad = 28.0f;
+
+const wchar_t* kNavGlyphs[] = {L"▤", L"▥", L"⟳", L"▶", L"◉", L"◐", L"⚙", L"◫", L"i"};
+
+void SetCornerPreference(HWND hwnd) {
+  // Win11 only; the attribute simply fails on Windows 10, which is fine (square corners there).
+  if (GetOsInfo().build < 22000) return;
+  enum { DWMWA_WINDOW_CORNER_PREFERENCE_LOCAL = 33 };
+  int pref = 2;  // DWMWCP_ROUND
+  DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE_LOCAL, &pref, sizeof(pref));
+}
+
+}  // namespace
+
+App::~App() {
+  for (auto& kv : thumbs_)
+    if (kv.second) kv.second->Release();
+  thumbs_.clear();
+  if (ui_.dwrite()) {
+    // text formats are owned by the cache inside Ui; released with the process
+  }
+}
+
+int App::Run(HINSTANCE inst, int attachPid) {
+  inst_ = inst;
+  attachPid_ = attachPid;
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  dpi_ = GetDpiForSystem();
+
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = &App::WndProc;
+  wc.hInstance = inst;
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.lpszClassName = kClass;
+  wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+  if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
+
+  int w = (int)(1040 * dpi_ / 96.0), h = (int)(760 * dpi_ / 96.0);
+  int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+  int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+  hwnd_ = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_ACCEPTFILES, kClass, L"TWallPaper 设置",
+                          WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr, inst, this);
+  if (!hwnd_) return 2;
+  // Frameless look: drop the caption but keep the resize border.
+  LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
+  SetWindowLongPtrW(hwnd_, GWL_STYLE, (style & ~WS_CAPTION));
+  SetCornerPreference(hwnd_);
+  ShowWindow(hwnd_, SW_SHOW);
+  UpdateWindow(hwnd_);
+
+  if (!InitGraphics()) return 3;
+
+  ipc_.Connect(
+      attachPid_,
+      [this](const Json& msg) {
+        auto* text = new std::string(msg.Dump(0));
+        if (!PostMessageW(hwnd_, WM_APP_IPC, 1, reinterpret_cast<LPARAM>(text))) delete text;
+      },
+      [this](bool ok) {
+        if (!PostMessageW(hwnd_, WM_APP_IPC, ok ? 2 : 3, 0))
+          LOGW("settings: connect state post failed");
+      });
+
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  ipc_.Close();
+  return 0;
+}
+
+bool App::InitGraphics() {
+  if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put()))) return false;
+  if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                 dw_.put_void())))
+    return false;
+  if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(wic_.put()))))
+    LOGW("WIC unavailable; thumbnails disabled");
+
+  // Pick a font that exists: Segoe UI Variable on Win11, Segoe UI on Win10.
+  std::wstring family = L"Segoe UI";
+  ComPtr<IDWriteFontCollection> coll;
+  if (SUCCEEDED(dw_->GetSystemFontCollection(coll.put(), FALSE)) && coll) {
+    UINT32 index = 0;
+    BOOL exists = FALSE;
+    if (SUCCEEDED(coll->FindFamilyName(L"Segoe UI Variable Text", &index, &exists)) && exists)
+      family = L"Segoe UI Variable Text";
+  }
+  if (!ui_.init(d2d_.get(), dw_.get(), family)) return false;
+  ui_.focusId = 0;
+
+  RECT rc{};
+  GetClientRect(hwnd_, &rc);
+  if (FAILED(d2d_->CreateHwndRenderTarget(
+          D2D1::RenderTargetProperties(
+              D2D1_RENDER_TARGET_TYPE_DEFAULT,
+              D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE), (float)dpi_,
+              (float)dpi_),
+          D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(rc.right, rc.bottom)),
+          rt_.put())))
+    return false;
+  rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  scale_ = dpi_ / 96.0f;
+
+  RebuildPalette();
+  state_.toast = [this](const std::wstring& t) { Toast(t); };
+  state_.thumb = [this](const std::wstring& p) { return Thumb(p); };
+  state_.pickFolder = [this] { return PickFolder(); };
+  state_.pickFiles = [this] { return PickFiles(); };
+
+  actions_.patch = [this](const Json& p) { SendPatch(p); };
+  actions_.command = [this](const char* n, Json a) { Command(n, std::move(a)); };
+  actions_.toast = [this](const std::wstring& t) { Toast(t); };
+  actions_.goPage = [this](int p) {
+    page_ = p;
+    scroll_ = 0;
+    KickAnimation();
+  };
+  return true;
+}
+
+void App::RebuildPalette() {
+  pal_ = MakePalette(state_.cfg.appearance.seedColor,
+                     IsDarkTheme(state_.cfg.appearance.themeMode));
+}
+
+void App::KickAnimation() {
+  lastInput_ = GetTickCount64();
+  if (!animating_) {
+    animating_ = true;
+    SetTimer(hwnd_, kAnimTimer, 16, nullptr);
+  }
+  InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::Toast(const std::wstring& text) {
+  pendingToast_ = text;
+  toastUntil_ = GetTickCount64() + 2600;
+  KickAnimation();
+}
+
+void App::SendPatch(const Json& patches) { ipc_.Patch(patches); }
+
+void App::Command(const char* name, Json args) { ipc_.Command(name, args); }
+
+void App::OnSnapshot(const Json& msg) {
+  const Json& payload = msg["payload"];
+  state_.snapshot = payload;
+  if (payload.Has("config")) {
+    state_.cfg = Config::FromJson(payload["config"]);
+    state_.cfg.Normalize();
+    RebuildPalette();
+  }
+  if (state_.selectedFolder.empty() && !state_.cfg.folders.empty())
+    state_.selectedFolder = state_.cfg.folders[0].id;
+}
+
+void App::OnEvent(const Json& msg) {
+  const Json& p = msg["payload"];
+  const std::string kind = p["kind"].AsString();
+  if (kind == "import_done") {
+    Toast(FormatW(L"导入完成：成功 %d，失败 %d", p["data"]["ok"].AsInt(0),
+                  p["data"]["failed"].AsInt(0)));
+  } else if (kind == "import_progress") {
+    Toast(FormatW(L"导入中 %d/%d", p["data"]["done"].AsInt(0), p["data"]["total"].AsInt(1)));
+  } else if (kind == "error") {
+    Toast(Utf8ToWide(p["data"].AsString()));
+  } else if (kind == "config_export") {
+    std::wstring text = Utf8ToWide(p["data"].AsString());
+    if (OpenClipboard(hwnd_)) {
+      EmptyClipboard();
+      size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+      HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+      if (mem) {
+        void* dst = GlobalLock(mem);
+        memcpy(dst, text.c_str(), bytes);
+        GlobalUnlock(mem);
+        SetClipboardData(CF_UNICODETEXT, mem);
+      }
+      CloseClipboard();
+      Toast(L"配置已复制到剪贴板");
+    }
+  } else if (kind == "now_playing" || kind == "folder_state") {
+    KickAnimation();
+  }
+  InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::DrawRail(Ui& ui, float w, float h) {
+  ui.fill({0, 0, w, h}, 0, pal_.surfaceContainer);
+  ui.text({20, 18, w - 16, 52}, L"TWallPaper", 17, pal_.onSurface);
+  ui.text({20, 46, w - 16, 68}, L"动态壁纸", 11, pal_.onSurfaceVariant);
+
+  float y = 78;
+  for (int i = 0; i < kPageCount; ++i) {
+    Rect r{12, y, w - 12, y + 46};
+    bool sel = (i == page_);
+    if (sel) ui.fill(r, 23, pal_.secondaryContainer);
+    int id = 9000 + i;
+    bool hit = ui.rowButton(id, r);
+    if (sel) {
+      ui.fill({r.l, r.t, r.l + 3, r.b}, 2, pal_.primary);
+    }
+    ui.text({r.l + 18, r.t, r.l + 44, r.b}, kNavGlyphs[i], 14,
+            sel ? pal_.onSecondaryContainer : pal_.onSurfaceVariant, 1);
+    ui.text({r.l + 46, r.t, r.r - 10, r.b}, PageName(i), 13.5f,
+            sel ? pal_.onSecondaryContainer : pal_.onSurfaceVariant);
+    if (hit) {
+      page_ = i;
+      scroll_ = 0;
+    }
+    y += 48;
+    if (i == kPagePlayback || i == kPageBehavior) y += 8;
+  }
+
+  // Connection chip at the bottom.
+  Rect chip{16, h - 56, w - 16, h - 16};
+  ui.fill(chip, 20, state_.connected ? pal_.secondaryContainer : pal_.surfaceContainerHigh);
+  ui.circle(chip.l + 18, (chip.t + chip.b) * 0.5f, 4,
+            state_.connected ? pal_.primary : pal_.error);
+  ui.text({chip.l + 30, chip.t, chip.r - 8, chip.b},
+          state_.connected ? L"已连接 Host" : L"Host 未连接", 12,
+          state_.connected ? pal_.onSecondaryContainer : pal_.onSurfaceVariant);
+}
+
+float App::DrawContent(Ui& ui, float x, float y, float w) {
+  float h = DrawPage(ui, pal_, state_, actions_, page_, x, y, w);
+  contentH_ = h;
+  return h;
+}
+
+void App::Paint() {
+  PAINTSTRUCT ps;
+  HDC dc = BeginPaint(hwnd_, &ps);
+  if (!rt_) {
+    EndPaint(hwnd_, &ps);
+    return;
+  }
+  static ULONGLONG last = GetTickCount64();
+  ULONGLONG now = GetTickCount64();
+  float dt = std::min(0.05f, (now - last) / 1000.0f);
+  last = now;
+
+  rt_->BeginDraw();
+  RECT rc{};
+  GetClientRect(hwnd_, &rc);
+  D2D1_SIZE_F size = rt_->GetSize();
+  ui.fill({0, 0, size.width, size.height}, 0, pal_.surface);
+
+  ui.begin(rt_.get(), pal_, input_, dt, scale_);
+  if (!pendingToast_.empty()) ui.snackbar(pendingToast_);
+  DrawRail(ui, kRailW * scale_, size.height);
+
+  float contentX = (kRailW + kPad) * scale_;
+  float contentW = size.width - contentX - kPad * scale_;
+  float top = kTopH * scale_;
+
+  // Top bar with page name + window buttons.
+  ui.text({contentX, 14 * scale_, contentX + contentW * 0.6f, top - 8},
+          PageName(page_), 15, pal_.onSurface);
+  if (!state_.connected)
+    ui.text({contentX, top - 24 * scale_, contentX + contentW, top - 4},
+            L"未连接 Host：请确认 TWallPaper.Host.exe 正在运行", 11, pal_.error);
+
+  Rect closeBtn{size.width - 46 * scale_, 12 * scale_, size.width - 14 * scale_, 44 * scale_};
+  Rect minBtn{size.width - 88 * scale_, 12 * scale_, size.width - 56 * scale_, 44 * scale_};
+  if (ui.button(9500, closeBtn, L"✕", BtnStyle::Text)) RequestClose();
+  if (ui.button(9501, minBtn, L"—", BtnStyle::Text)) ShowWindow(hwnd_, SW_MINIMIZE);
+
+  // Scrollable content area.
+  float viewTop = top + 8 * scale_;
+  float viewH = size.height - viewTop - 8 * scale_;
+  ui.pushClip({0, viewTop, size.width, size.height});
+  ui.pushClip({contentX - 4, viewTop, size.width, size.height});
+  float h = DrawContent(ui, contentX, viewTop + 6 * scale_ - scroll_, contentW);
+  ui.popClip();
+  ui.popClip();
+
+  float maxScroll = std::max(0.0f, h - viewH + 24 * scale_);
+  if (scroll_ > maxScroll) scroll_ = maxScroll;
+  if (scroll_ > 0) {
+    // Simple scrollbar thumb.
+    float trackH = viewH;
+    float thumbH = std::max(40 * scale_, trackH * (viewH / (h + 1)));
+    float t = scroll_ / (maxScroll + 1);
+    float ty = viewTop + (trackH - thumbH) * t;
+    ui.fill({size.width - 6 * scale_, ty, size.width - 2 * scale_, ty + thumbH}, 2,
+            pal_.outline, 0.6f);
+  }
+
+  ui.end();
+  HRESULT hr = rt_->EndDraw();
+  if (hr == D2DERR_RECREATE_TARGET) rt_.reset();
+  EndPaint(hwnd_, &ps);
+
+  input_.pressed = false;
+  input_.released = false;
+  input_.key = 0;
+  input_.wheel = 0;
+
+  bool idle = (GetTickCount64() - lastInput_) > 700 && pendingToast_.empty();
+  if (idle && animating_) {
+    animating_ = false;
+    KillTimer(hwnd_, kAnimTimer);
+  }
+  if (!pendingToast_.empty()) {
+    if (GetTickCount64() > toastUntil_)
+      pendingToast_.clear();
+    else
+      InvalidateRect(hwnd_, nullptr, FALSE);
+  }
+}
+
+ID2D1Bitmap* App::Thumb(const std::wstring& path) {
+  auto it = thumbs_.find(path);
+  if (it != thumbs_.end()) return it->second;
+  if (!wic_ || !rt_) return nullptr;
+  ComPtr<IWICBitmapDecoder> dec;
+  if (FAILED(wic_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                             WICDecodeMetadataCacheOnDemand, dec.put()))) {
+    thumbs_[path] = nullptr;
+    return nullptr;
+  }
+  ComPtr<IWICBitmapFrameDecode> frame;
+  if (FAILED(dec->GetFrame(0, frame.put()))) {
+    thumbs_[path] = nullptr;
+    return nullptr;
+  }
+  ComPtr<IWICFormatConverter> conv;
+  if (FAILED(wic_->CreateFormatConverter(conv.put())) ||
+      FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
+                              WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+    thumbs_[path] = nullptr;
+    return nullptr;
+  }
+  ID2D1Bitmap* bmp = nullptr;
+  if (FAILED(rt_->CreateBitmapFromWicBitmap(conv.get(), nullptr, &bmp))) {
+    thumbs_[path] = nullptr;
+    return nullptr;
+  }
+  thumbs_[path] = bmp;
+  return bmp;
+}
+
+std::wstring App::PickFolder() {
+  ComPtr<IFileOpenDialog> dlg;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(dlg.put()))))
+    return {};
+  DWORD opts = 0;
+  dlg->GetOptions(&opts);
+  dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+  if (FAILED(dlg->Show(hwnd_))) return {};
+  ComPtr<IShellItem> item;
+  if (FAILED(dlg->GetResult(item.put()))) return {};
+  PWSTR path = nullptr;
+  if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return {};
+  std::wstring out = path;
+  CoTaskMemFree(path);
+  return out;
+}
+
+std::vector<std::wstring> App::PickFiles() {
+  std::vector<std::wstring> out;
+  ComPtr<IFileOpenDialog> dlg;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(dlg.put()))))
+    return out;
+  DWORD opts = 0;
+  dlg->GetOptions(&opts);
+  dlg->SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+  COMDLG_FILTERSPEC filters[] = {{L"媒体文件", L"*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.mp4;*.mkv;*.webm;*.mov;*.avi"},
+                                 {L"所有文件", L"*.*"}};
+  dlg->SetFileTypes(2, filters);
+  if (FAILED(dlg->Show(hwnd_))) return out;
+  ComPtr<IShellItemArray> items;
+  if (FAILED(dlg->GetResults(items.put()))) return out;
+  DWORD count = 0;
+  items->GetCount(&count);
+  for (DWORD i = 0; i < count; ++i) {
+    ComPtr<IShellItem> item;
+    if (FAILED(items->GetItemAt(i, item.put()))) continue;
+    PWSTR path = nullptr;
+    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+      out.emplace_back(path);
+      CoTaskMemFree(path);
+    }
+  }
+  return out;
+}
+
+void App::OnDrop(HDROP drop) {
+  UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+  std::vector<std::wstring> files;
+  for (UINT i = 0; i < n; ++i) {
+    wchar_t buf[MAX_PATH * 2];
+    if (DragQueryFileW(drop, i, buf, _countof(buf))) files.emplace_back(buf);
+  }
+  DragFinish(drop);
+  if (files.empty()) return;
+  if (state_.selectedFolder.empty()) {
+    Toast(L"请先在「媒体库」选择一个目标文件夹");
+    return;
+  }
+  if (files.size() == 1 && DirExists(files[0])) {
+    Json a = Json::MakeObject();
+    a.Set("path", Narrow(files[0]));
+    Command("add_folder", a);
+    return;
+  }
+  Json a = Json::MakeObject();
+  a.Set("folderId", state_.selectedFolder);
+  a.Set("mode", state_.cfg.importDefaultMode);
+  a.Set("conflict", state_.cfg.importConflictPolicy);
+  Json arr = Json::MakeArray();
+  for (auto& f : files) arr.Push(Json(Narrow(f)));
+  a.Set("files", arr);
+  Command("import", a);
+  Toast(FormatW(L"开始导入 %zu 个文件", files.size()));
+}
+
+void App::RequestClose() {
+  if (state_.cfg.closeUiBehavior == "exit_all") Command("quit_host", Json::MakeObject());
+  DestroyWindow(hwnd_);
+}
+
+LRESULT CALLBACK App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  auto* self = reinterpret_cast<App*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+  if (msg == WM_NCCREATE) {
+    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+    self = static_cast<App*>(cs->lpCreateParams);
+    SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    self->hwnd_ = h;
+  }
+  return self ? self->Handle(h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+}
+
+LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_APP_IPC: {
+      if (wp == 1) {
+        auto* text = reinterpret_cast<std::string*>(lp);
+        Json msg;
+        if (text && IpcParse(*text, msg)) {
+          const std::string type = msg["type"].AsString();
+          if (type == "snapshot") {
+            OnSnapshot(msg);
+            KickAnimation();
+          } else if (type == "welcome") {
+            state_.welcome = msg["payload"];
+          } else if (type == "event") {
+            OnEvent(msg);
+          } else if (type == "ack") {
+            if (!msg["payload"]["ok"].AsBool(true)) {
+              Toast(L"操作失败");
+            }
+          }
+        }
+        delete text;
+        InvalidateRect(h, nullptr, FALSE);
+      } else if (wp == 2) {
+        state_.connected = true;
+        Toast(L"已连接 Host");
+        InvalidateRect(h, nullptr, FALSE);
+      } else if (wp == 3) {
+        state_.connected = false;
+        InvalidateRect(h, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_PAINT:
+      Paint();
+      return 0;
+    case WM_SIZE: {
+      if (rt_) rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp)));
+      KickAnimation();
+      return 0;
+    }
+    case WM_DPICHANGED: {
+      dpi_ = HIWORD(wp);
+      scale_ = dpi_ / 96.0f;
+      RECT* r = reinterpret_cast<RECT*>(lp);
+      SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+      for (auto& kv : thumbs_)
+        if (kv.second) kv.second->Release();
+      thumbs_.clear();
+      rt_.reset();
+      InitGraphics();
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      input_.x = (float)GET_X_LPARAM(lp);
+      input_.y = (float)GET_Y_LPARAM(lp);
+      lastInput_ = GetTickCount64();
+      InvalidateRect(h, nullptr, FALSE);
+      return 0;
+    }
+    case WM_LBUTTONDOWN:
+      SetCapture(h);
+      input_.down = true;
+      input_.pressed = true;
+      input_.x = (float)GET_X_LPARAM(lp);
+      input_.y = (float)GET_Y_LPARAM(lp);
+      KickAnimation();
+      return 0;
+    case WM_LBUTTONUP:
+      ReleaseCapture();
+      input_.down = false;
+      input_.released = true;
+      input_.x = (float)GET_X_LPARAM(lp);
+      input_.y = (float)GET_Y_LPARAM(lp);
+      KickAnimation();
+      return 0;
+    case WM_MOUSEWHEEL: {
+      int delta = GET_WHEEL_DELTA_WPARAM(wp);
+      scroll_ -= delta * 0.7f;
+      if (scroll_ < 0) scroll_ = 0;
+      KickAnimation();
+      return 0;
+    }
+    case WM_KEYDOWN:
+      input_.key = (int)wp;
+      input_.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+      KickAnimation();
+      return 0;
+    case WM_TIMER:
+      if (wp == kAnimTimer) {
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+      }
+      break;
+    case WM_DROPFILES:
+      OnDrop(reinterpret_cast<HDROP>(wp));
+      return 0;
+    case WM_NCHITTEST: {
+      LRESULT hit = DefWindowProcW(h, msg, wp, lp);
+      if (hit == HTCLIENT) {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        ScreenToClient(h, &pt);
+        RECT rc{};
+        GetClientRect(h, &rc);
+        // Keep the window buttons clickable: only the left part of the bar drags.
+        if (pt.y < (int)(kTopH * scale_) && pt.x < rc.right - (int)(110 * scale_))
+          return HTCAPTION;
+      }
+      return hit;
+    }
+    case WM_CLOSE:
+      RequestClose();
+      return 0;
+    case WM_DESTROY:
+      PostQuitMessage(0);
+      return 0;
+    default:
+      break;
+  }
+  return DefWindowProcW(h, msg, wp, lp);
+}
+
+}  // namespace tw

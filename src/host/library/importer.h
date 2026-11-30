@@ -1,0 +1,42 @@
+#pragma once
+#include <windows.h>
+
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace tw {
+
+struct ImportRequest {
+  std::string jobId;
+  std::wstring targetDir;
+  std::vector<std::wstring> files;
+  std::string mode = "copy";       // copy|move|reference
+  std::string conflict = "rename"; // skip|overwrite|rename
+};
+
+class Importer {
+ public:
+  using Progress = std::function<void(const std::string& jobId, int done, int total,
+                                      const std::wstring& file, bool ok, const std::string& err)>;
+  using Done = std::function<void(const std::string& jobId, int ok, int failed)>;
+  ~Importer();
+
+  bool busy() const { return busy_; }
+  void Start(ImportRequest req, Progress progress, Done done);
+  void Cancel(const std::string& jobId);
+
+ private:
+  void Run(ImportRequest req, Progress progress, Done done);
+
+  std::thread th_;
+  std::atomic<bool> cancel_{false};
+  std::atomic<bool> busy_{false};
+  std::mutex mu_;
+  std::string jobId_;
+};
+
+}  // namespace tw
