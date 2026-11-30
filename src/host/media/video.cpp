@@ -482,9 +482,14 @@ HRESULT VideoPlayer::NextFrame(ID3D11Texture2D** tex, ID3D11ShaderResourceView**
     *tsHns = ts ? ts : 0;
     if (hw_) {
       ComPtr<IMFMediaBuffer> buf;
-      if (FAILED(sample->GetBufferByIndex(0, buf.put()))) return E_FAIL;
+      if (FAILED(sample->GetBufferByIndex(0, buf.put())) || !buf) return E_FAIL;
+      // IMFDXGIBuffer::GetResource is the documented way to reach the decoder's D3D11 surface.
+      // (MR_BUFFER_SERVICE is not exported by any SDK import library, so it cannot be linked.)
+      ComPtr<IMFDXGIBuffer> dxgiBuf;
       ComPtr<ID3D11Texture2D> srcTex;
-      if (FAILED(MFGetService(buf.get(), MR_BUFFER_SERVICE, IID_PPV_ARGS(srcTex.put()))) || !srcTex) {
+      if (SUCCEEDED(buf->QueryInterface(IID_PPV_ARGS(dxgiBuf.put()))) && dxgiBuf)
+        dxgiBuf->GetResource(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(srcTex.put()));
+      if (!srcTex) {
         LOGW("decoder buffer is not a D3D11 texture; dropping hardware path");
         return E_FAIL;
       }
