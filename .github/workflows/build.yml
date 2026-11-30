@@ -85,29 +85,17 @@ jobs:
             build/bin/*.pdb
           if-no-files-found: error
 
-      # Log channel: the sandbox cannot download the archive-redirect log endpoint,
-      # but plain git works, so failures are published to the ci/log branch.
-      - name: Publish logs
-        if: always()
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $dir = Join-Path $env:RUNNER_TEMP "logpush"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          foreach ($f in @("configure.log", "build.log", "test.log")) {
-            if (Test-Path $f) { Copy-Item $f (Join-Path $dir $f) }
-          }
-          "run=$env:GITHUB_RUN_ID`nsha=$env:GITHUB_SHA`nresult=${{ job.status }}" |
-            Out-File -Encoding utf8 (Join-Path $dir "meta.txt")
-          Push-Location $dir
-          git init -q -b ci-log
-          git config user.email "ci@twallpaper.invalid"
-          git config user.name "TWallPaper CI"
-          git add -A
-          git commit -q -m "ci log $env:GITHUB_RUN_ID"
-          git push --force "https://x-access-token:$env:GH_TOKEN@github.com/$env:GITHUB_REPOSITORY.git" ci-log:ci-log
-          Pop-Location
+      # 失败时的现场：日志作为普通 artifact 上传（不再往仓库里推 ci-log 分支）。
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: TWallPaper-${{ matrix.config }}-x64-logs
+          path: |
+            configure.log
+            build.log
+            test.log
+          if-no-files-found: ignore
 
 
   # Package the freshly built binaries into a GitHub Release. Runs for a v* tag push, or when the
