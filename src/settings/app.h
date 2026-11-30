@@ -39,6 +39,7 @@ class App {
   void FlushPatches();
   void ApplyLocalPatch(const Json& patches);  // optimistic update so sliders never snap back
   void ReleaseThumbs();
+  void ConnectToHost();
   void Command(const char* name, Json args);
   void Toast(const std::wstring& text);
   ID2D1Bitmap* Thumb(const std::wstring& path);

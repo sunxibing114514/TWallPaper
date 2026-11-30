@@ -26,6 +26,7 @@ constexpr wchar_t kClass[] = L"TWallPaperSettings";
 constexpr UINT WM_APP_IPC = WM_APP + 60;
 constexpr UINT_PTR kAnimTimer = 1;
 constexpr UINT_PTR kPatchTimer = 2;
+constexpr UINT_PTR kReconnectTimer = 3;
 constexpr size_t kMaxThumbs = 200;
 constexpr UINT kThumbMaxDim = 320;
 constexpr float kRailW = 236.0f;
@@ -83,16 +84,7 @@ int App::Run(HINSTANCE inst, int attachPid) {
 
   if (!InitGraphics()) return 3;
 
-  ipc_.Connect(
-      attachPid_,
-      [this](const Json& msg) {
-        auto* text = new std::string(msg.Dump(0));
-        if (!PostMessageW(hwnd_, WM_APP_IPC, 1, reinterpret_cast<LPARAM>(text))) delete text;
-      },
-      [this](bool ok) {
-        if (!PostMessageW(hwnd_, WM_APP_IPC, ok ? 2 : 3, 0))
-          LOGW("settings: connect state post failed");
-      });
+  ConnectToHost();
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -158,6 +150,19 @@ bool App::InitGraphics() {
 void App::RebuildPalette() {
   pal_ = MakePalette(state_.cfg.appearance.seedColor,
                      IsDarkTheme(state_.cfg.appearance.themeMode));
+}
+
+void App::ConnectToHost() {
+  ipc_.Connect(
+      attachPid_,
+      [this](const Json& msg) {
+        auto* text = new std::string(msg.Dump(0));
+        if (!PostMessageW(hwnd_, WM_APP_IPC, 1, reinterpret_cast<LPARAM>(text))) delete text;
+      },
+      [this](bool ok) {
+        if (!PostMessageW(hwnd_, WM_APP_IPC, ok ? 2 : 3, 0))
+          LOGW("settings: connect state post failed");
+      });
 }
 
 void App::KickAnimation() {
@@ -607,10 +612,13 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(h, nullptr, FALSE);
       } else if (wp == 2) {
         state_.connected = true;
+        KillTimer(h, kReconnectTimer);
         Toast(L"已连接 Host");
         InvalidateRect(h, nullptr, FALSE);
       } else if (wp == 3) {
         state_.connected = false;
+        // Keep trying: the Host may have been restarted from the tray menu.
+        SetTimer(h, kReconnectTimer, 2000, nullptr);
         InvalidateRect(h, nullptr, FALSE);
       }
       return 0;
@@ -680,6 +688,14 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (wp == kPatchTimer) {
         FlushPatches();
+        return 0;
+      }
+      if (wp == kReconnectTimer) {
+        if (state_.connected) {
+          KillTimer(h, kReconnectTimer);
+        } else {
+          ConnectToHost();
+        }
         return 0;
       }
       break;

@@ -36,6 +36,7 @@ class HostApp {
   bool Init();
   void Shutdown();
   bool MountDesktop();
+  void EnsureMountedIfNeeded();
   void RemountDesktop();
   void StartWatching();
   void StopWatching();

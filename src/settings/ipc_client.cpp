@@ -11,7 +11,8 @@ bool IpcClient::Connect(int, OnMessage onMessage, OnConnection onConnection) {
   onConnection_ = std::move(onConnection);
   const std::wstring name = IpcPipeName();
   HANDLE pipe = INVALID_HANDLE_VALUE;
-  for (int attempt = 0; attempt < 20; ++attempt) {
+  // 6 x 250 ms: a hung Host must not freeze our UI thread for seconds on every retry.
+  for (int attempt = 0; attempt < 6; ++attempt) {
     pipe = CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
                        nullptr);
     if (pipe != INVALID_HANDLE_VALUE) break;

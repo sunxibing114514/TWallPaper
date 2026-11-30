@@ -128,7 +128,6 @@ bool HostApp::Init() {
                                                       PostPack(hwnd_, [this] { ShowNext(false); });
                                                   }});
 
-  MountDesktop();
   engine_->Start();
   appliedEnabled_ = cfg_.GetSnapshot().wallpaperEnabled;
   engine_->SetEnabled(appliedEnabled_);
@@ -197,6 +196,7 @@ void HostApp::Shutdown() {
 
 bool HostApp::MountDesktop() {
   if (!cfg_.GetSnapshot().wallpaperEnabled) return false;
+  if (currentId_.empty()) return false;  // nothing to render yet: leave the system wallpaper alone
   std::string err;
   if (mounter_.Mount(d3d_, monitors_.all(), &err)) {
     UpdateTrayState();
@@ -219,12 +219,24 @@ bool HostApp::MountDesktop() {
       }
     }
   }
-  if (!ok) mounter_.ApplySolidFallback(RGB(0, 0, 0));
-  if (engine_) {
-    engine_->RequestRedraw();
+  if (!ok) {
+    // Deliberately no "solid black" fallback: repainting the user's desktop black is
+    // indistinguishable from a broken machine. Keep their wallpaper and report it instead.
+    LOGW("all mount levels failed; leaving the current desktop wallpaper untouched");
+    tray_.SetTip(L"TWallPaper - 当前系统无法注入动态壁纸（桌面壁纸未改动）");
+    BroadcastEvent("error", Json("当前系统不支持动态壁纸注入，桌面壁纸保持不变"));
+    return false;
   }
-  tray_.SetTip(L"TWallPaper - 已降级为静态壁纸（当前系统不支持注入）");
+  if (engine_) engine_->RequestRedraw();
+  tray_.SetTip(L"TWallPaper - 已降级为静态壁纸（不支持动态注入）");
   return false;
+}
+
+// Mount only when there is media to show; called right before the first frame is pushed.
+void HostApp::EnsureMountedIfNeeded() {
+  if (!engine_ || currentId_.empty()) return;
+  if (mounter_.mounted()) return;
+  if (MountDesktop()) engine_->RequestRedraw();
 }
 
 void HostApp::SaveUserWallpaperOnce() {
@@ -332,6 +344,7 @@ void HostApp::ShowItemById(const std::string& id, bool fade) {
     return;
   }
   currentId_ = id;
+  EnsureMountedIfNeeded();
   if (engine_) engine_->ShowItem(it, fade);
   std::string itemId = id;
   cfg_.Mutate(
@@ -354,7 +367,7 @@ void HostApp::ApplyEnabled(bool on) {
   appliedEnabled_ = on;
   engine_->SetEnabled(on);
   if (on) {
-    if (!mounter_.mounted()) MountDesktop();
+    if (!currentId_.empty() && !mounter_.mounted()) MountDesktop();
     // Only reload the media on a real off->on transition. Reloading on every config patch made
     // dragging a slider restart the video a dozen times per second.
     if (!wasOn && !currentId_.empty()) {
