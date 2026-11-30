@@ -84,7 +84,7 @@ static void TestConfig() {
   patches.Push(p);
   std::string err;
   CHECK(store.ApplyPatch(patches, &err));
-  CHECK(store.Get().folders[0].enabled == false);
+  CHECK(store.Snapshot().folders[0].enabled == false);
 
   // Three-level override resolution.
   tw::Config cfg2;
