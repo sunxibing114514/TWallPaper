@@ -9,10 +9,31 @@
 namespace tw {
 namespace {
 
-std::wstring PipeSecurityDescriptor() {
-  // Owner + full control for the current user only; remote clients are rejected by the flags.
-  return L"D:(A;;GA;;;IU)(A;;GA;;;SY)";
+// Full control for the current user + SYSTEM only. "IU" (any interactive user) would let a second
+// logged-in account drive our Host.
+std::wstring PipeSddl() {
+  std::wstring sid = L"IU";
+  HANDLE token = nullptr;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    DWORD len = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &len);
+    if (len) {
+      std::string buf(len, '\0');
+      if (GetTokenInformation(token, TokenUser, buf.data(), len, &len)) {
+        auto* user = reinterpret_cast<TOKEN_USER*>(buf.data());
+        LPWSTR s = nullptr;
+        if (ConvertSidToStringSidW(user->User.Sid, &s) && s) {
+          sid = s;
+          LocalFree(s);
+        }
+      }
+    }
+    CloseHandle(token);
+  }
+  return L"D:(A;;GA;;;" + sid + L")(A;;GA;;;SY)";
 }
+
+constexpr size_t kMaxQueuedFrames = 512;
 
 }  // namespace
 
@@ -37,19 +58,31 @@ void IpcServer::Stop() {
     }
   }
   if (accept_.joinable()) accept_.join();
+
   std::map<int, std::shared_ptr<Session>> copy;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    copy = sessions_;
-    sessions_.clear();
+    copy.swap(sessions_);
   }
   for (auto& kv : copy) {
-    if (kv.second->pipe) {
-      CancelIoEx(kv.second->pipe, nullptr);
-      CloseHandle(kv.second->pipe);
-      kv.second->pipe = nullptr;
+    auto& s = *kv.second;
+    s.dead = true;
+    if (s.stopEvent) SetEvent(s.stopEvent);
+    if (s.pipe) CancelIoEx(s.pipe, nullptr);
+    if (s.reader.joinable()) s.reader.join();
+    if (s.writer.joinable()) s.writer.join();
+    if (s.pipe) {
+      CloseHandle(s.pipe);
+      s.pipe = nullptr;
     }
-    if (kv.second->reader.joinable()) kv.second->reader.join();
+    if (s.writeEvent) {
+      CloseHandle(s.writeEvent);
+      s.writeEvent = nullptr;
+    }
+    if (s.stopEvent) {
+      CloseHandle(s.stopEvent);
+      s.stopEvent = nullptr;
+    }
   }
 }
 
@@ -58,7 +91,7 @@ void IpcServer::AcceptLoop() {
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
   PSECURITY_DESCRIPTOR sd = nullptr;
-  std::wstring sddl = PipeSecurityDescriptor();
+  std::wstring sddl = PipeSddl();
   if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
                                                            nullptr)) {
     sa.lpSecurityDescriptor = sd;
@@ -93,6 +126,8 @@ void IpcServer::AcceptLoop() {
     }
     auto session = std::make_shared<Session>();
     session->pipe = pipe;
+    session->writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    session->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     int id = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -101,14 +136,43 @@ void IpcServer::AcceptLoop() {
     }
     LOGI("ipc session %d connected", id);
     if (onConnect_) onConnect_(id, true);
+    session->writer = std::thread([this, id, session] { WriterLoop(id, session); });
     session->reader = std::thread([this, id, session] { ReaderLoop(id, session); });
   }
   if (sd) LocalFree(sd);
 }
 
+void IpcServer::WriterLoop(int id, std::shared_ptr<Session> session) {
+  for (;;) {
+    HANDLE waits[2] = {session->stopEvent, session->writeEvent};
+    DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    if (w == WAIT_OBJECT_0) return;  // stop
+    if (w != WAIT_OBJECT_0 + 1) return;
+
+    std::string frame;
+    bool have = false;
+    {
+      std::lock_guard<std::mutex> lk(session->qMu);
+      if (!session->queue.empty()) {
+        frame = std::move(session->queue.front());
+        session->queue.pop_front();
+        have = true;
+      }
+    }
+    if (!have) continue;
+    if (session->dead || !session->pipe) return;
+    if (!IpcWriteFrame(session->pipe, frame)) {
+      LOGW("ipc session %d: write failed, dropping", id);
+      session->dead = true;
+      if (session->pipe) CancelIoEx(session->pipe, nullptr);  // wake the reader so it cleans up
+      return;
+    }
+  }
+}
+
 void IpcServer::ReaderLoop(int id, std::shared_ptr<Session> session) {
   std::string frame;
-  while (running_ && session->pipe && IpcReadFrame(session->pipe, frame)) {
+  while (running_ && !session->dead && session->pipe && IpcReadFrame(session->pipe, frame)) {
     Json msg;
     if (!IpcParse(frame, msg)) {
       LOGW("ipc session %d: bad frame (%zu bytes)", id, frame.size());
@@ -132,12 +196,35 @@ void IpcServer::DropSession(int id) {
     s = it->second;
     sessions_.erase(it);
   }
+  s->dead = true;
+  if (s->stopEvent) SetEvent(s->stopEvent);
+  if (s->pipe) CancelIoEx(s->pipe, nullptr);
+
+  const bool inReader = s->reader.joinable() && s->reader.get_id() == std::this_thread::get_id();
+  if (s->reader.joinable()) {
+    if (inReader)
+      s->reader.detach();
+    else
+      s->reader.join();
+  }
+  if (s->writer.joinable()) {
+    if (s->writer.get_id() == std::this_thread::get_id())
+      s->writer.detach();
+    else
+      s->writer.join();
+  }
   if (s->pipe) {
     CloseHandle(s->pipe);
     s->pipe = nullptr;
   }
-  if (s->reader.joinable() && s->reader.get_id() != std::this_thread::get_id())
-    s->reader.detach();  // we are inside the reader thread
+  if (s->writeEvent) {
+    CloseHandle(s->writeEvent);
+    s->writeEvent = nullptr;
+  }
+  if (s->stopEvent) {
+    CloseHandle(s->stopEvent);
+    s->stopEvent = nullptr;
+  }
   if (onConnect_) onConnect_(id, false);
   LOGI("ipc session %d closed", id);
 }
@@ -150,8 +237,13 @@ void IpcServer::Send(int sessionId, const std::string& frame) {
     if (it == sessions_.end()) return;
     s = it->second;
   }
-  std::lock_guard<std::mutex> wl(s->writeMu);
-  if (s->pipe) IpcWriteFrame(s->pipe, frame);
+  if (s->dead || !s->writeEvent) return;
+  {
+    std::lock_guard<std::mutex> lk(s->qMu);
+    if (s->queue.size() >= kMaxQueuedFrames) s->queue.pop_front();  // keep the newest state
+    s->queue.push_back(frame);
+  }
+  SetEvent(s->writeEvent);
 }
 
 void IpcServer::Broadcast(const std::string& frame) {

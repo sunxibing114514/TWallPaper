@@ -52,15 +52,15 @@ bool FolderWatcher::Start(std::string folderId, std::wstring path, int debounceM
 }
 
 void FolderWatcher::Stop() {
-  if (running_) {
-    running_ = false;
-    if (stopEvent_) SetEvent(stopEvent_);
-    if (dir_ && dir_ != INVALID_HANDLE_VALUE) CancelIoEx(dir_, nullptr);
-    if (thread_) {
-      WaitForSingleObject(thread_, 3000);
-      CloseHandle(thread_);
-      thread_ = nullptr;
-    }
+  running_ = false;
+  if (stopEvent_) SetEvent(stopEvent_);
+  if (dir_ && dir_ != INVALID_HANDLE_VALUE) CancelIoEx(dir_, nullptr);
+  // Always reap the thread handle, even when the worker already exited on its own (unreachable
+  // folder): otherwise every such folder leaked one handle.
+  if (thread_) {
+    WaitForSingleObject(thread_, 1500);
+    CloseHandle(thread_);
+    thread_ = nullptr;
   }
   if (dir_) {
     CloseHandle(dir_);

@@ -26,7 +26,8 @@ class Importer {
   ~Importer();
 
   bool busy() const { return busy_; }
-  void Start(ImportRequest req, Progress progress, Done done);
+  // Returns false when a job is already running; the caller must report that to the UI.
+  bool Start(ImportRequest req, Progress progress, Done done);
   void Cancel(const std::string& jobId);
 
  private:

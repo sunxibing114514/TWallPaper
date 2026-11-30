@@ -77,6 +77,7 @@ class Engine {
   void CapturePrevLocked(ID3D11Texture2D* src);
   void ReleasePrevLocked();
   void DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, float alpha);
+  void RequestNextLocked(const char* why);
   void DrawOnceLocked();
   void TickVideoLocked();
 
@@ -116,6 +117,9 @@ class Engine {
   LONGLONG lastPresentHns_ = 0;
   std::string pauseReason_;
   Status cached_;
+
+  int failStreak_ = 0;
+  bool handlesClosed_ = false;
 
   ULONGLONG lastCpu100ns_ = 0;
   int64_t lastCpuSampleMs_ = 0;

@@ -1,6 +1,8 @@
 #pragma once
 #include <windows.h>
 
+#include <atomic>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -13,6 +15,8 @@
 namespace tw {
 
 // Duplex named-pipe server (Host side). Frames: 4-byte LE length + UTF-8 JSON.
+// Every session has its own writer thread: Broadcast() only enqueues, so a stalled or hung settings
+// process can never block the Host's UI thread (which would freeze wallpaper rotation and the tray).
 class IpcServer {
  public:
   using MessageHandler = std::function<void(int sessionId, const Json& msg)>;
@@ -29,11 +33,17 @@ class IpcServer {
   struct Session {
     HANDLE pipe = nullptr;
     std::thread reader;
-    std::mutex writeMu;
+    std::thread writer;
+    HANDLE writeEvent = nullptr;
+    HANDLE stopEvent = nullptr;
+    std::mutex qMu;
+    std::deque<std::string> queue;
+    std::atomic<bool> dead{false};
   };
 
   void AcceptLoop();
   void ReaderLoop(int id, std::shared_ptr<Session> session);
+  void WriterLoop(int id, std::shared_ptr<Session> session);
   void DropSession(int id);
 
   mutable std::mutex mu_;

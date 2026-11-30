@@ -35,15 +35,34 @@ bool Engine::Start() {
 void Engine::Stop() {
   if (!running_) return;
   running_ = false;
-  SetEvent(stop_);
-  SetEvent(wake_);
+  HANDLE w = wake_, s = stop_;
+  wake_ = stop_ = nullptr;  // published before the close so RequestRedraw() cannot signal a dead handle
+  if (w) SetEvent(w);
+  if (s) SetEvent(s);
   if (thread_.joinable()) thread_.join();
   std::lock_guard<std::mutex> lk(stateMu_);
   CloseMediaLocked();
   ReleasePrevLocked();
-  if (wake_) CloseHandle(wake_);
-  if (stop_) CloseHandle(stop_);
-  wake_ = stop_ = nullptr;
+  if (!handlesClosed_) {
+    if (w) CloseHandle(w);
+    if (s) CloseHandle(s);
+    handlesClosed_ = true;
+  }
+}
+
+// Decode/protected-content failure: ask the Host for the next item, but never spin forever when the
+// whole library is unplayable (8 consecutive failures = stop asking and show the last error).
+void Engine::RequestNextLocked(const char* why) {
+  ++failStreak_;
+  if (failStreak_ == 1 || failStreak_ % 3 == 0)
+    LOGW("item failed (%s), streak=%d", why, failStreak_);
+  needsNext_ = true;
+  if (failStreak_ < 8) {
+    if (deps_.onNeedsNext) deps_.onNeedsNext();
+  } else if (failStreak_ == 8) {
+    lastError_ = "没有可播放的媒体（已连续失败 8 次，轮播暂停）";
+    LOGW("%s", lastError_.c_str());
+  }
 }
 
 void Engine::RequestRedraw() {
@@ -184,11 +203,13 @@ void Engine::CapturePrevLocked(ID3D11Texture2D* src) {
 }
 
 void Engine::DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, float alpha) {
-  if (!srv || !deps_.mounter->mounted()) return;
+  if (!srv) return;
   const Effective& eff = eff_;
-  DrawParams p;
-  for (auto& win : deps_.mounter->windows()) {
-    if (!win.rtv()) continue;
+  // ForEachWindow keeps the mount/unmount on the UI thread from invalidating the window list while
+  // the render thread is iterating it.
+  deps_.mounter->ForEachWindow([&](WallWindow& win) {
+    if (!win.rtv()) return;
+    DrawParams p;
     D3dDevice::ComputeUv(eff.fitMode, win.width(), win.height(), w, h, p);
     p.alpha = 1.0f;
     if (havePrev_ && prevCopy_.valid()) {
@@ -197,7 +218,7 @@ void Engine::DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, floa
     p.alpha = alpha;
     deps_.d3d->DrawQuad(win.rtv(), win.width(), win.height(), srv, p, !havePrev_);
     win.Present(true);
-  }
+  });
   ++presentedFrames_;
 }
 
@@ -224,21 +245,24 @@ void Engine::TickVideoLocked() {
   if (hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE || (player_ && player_->protectedContent())) {
     LOGW("protected content rejected: %s", Narrow(item_.name).c_str());
     lastError_ = "不支持的视频（受保护内容）";
-    needsNext_ = true;
-    if (deps_.onNeedsNext) deps_.onNeedsNext();
+    RequestNextLocked("protected");
     return;
   }
   if (FAILED(hr) || !srv) {
     LOGW("decode failed 0x%08lx for %s", (unsigned long)hr, Narrow(item_.name).c_str());
     lastError_ = "解码失败";
-    needsNext_ = true;
-    if (deps_.onNeedsNext) deps_.onNeedsNext();
+    RequestNextLocked("decode");
     return;
   }
+  failStreak_ = 0;
   const int fpsCap = fpsCap_;
   if (fpsCap > 0 && lastPresentHns_ > 0) {
     const LONGLONG interval = 10000000ll / fpsCap;
-    if (ts - lastPresentHns_ < interval - 1000) return;  // drop, keep playing
+    if (ts - lastPresentHns_ < interval - 1000) {
+      // Frame dropped by the fps cap: yield instead of spinning on the decode loop.
+      WaitForSingleObject(wake_, 4);
+      return;
+    }
   }
   player_->WaitFrame(ts, eff_.playbackRate > 0 ? eff_.playbackRate : 1.0);
   lastPresentHns_ = ts;
@@ -278,7 +302,11 @@ void Engine::ThreadMain() {
     {
       std::lock_guard<std::mutex> lk(stateMu_);
       if (pendingItem_) {
-        if (!LoadItemLocked(*pendingItem_)) needsNext_ = true;
+        if (LoadItemLocked(*pendingItem_)) {
+          failStreak_ = 0;
+        } else {
+          RequestNextLocked("open");
+        }
         pendingItem_.reset();
         hasPending = true;
       }

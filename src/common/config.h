@@ -109,22 +109,23 @@ struct Effective {
   double weight = 1.0;
 };
 
+// Thread-safe snapshot store. The UI thread patches it, the render thread and the library worker
+// read copies of it; every accessor takes the same mutex so a patch can never be read half-applied.
 class ConfigStore {
  public:
-  // Not thread-safe by itself: callers hold their own lock or call from one thread (Host core).
   bool Load(std::string* err);
   bool Save(std::string* err);
-  const Config& Get() const { return cfg_; }
   Config Snapshot() const;
-  Config GetSnapshot() const { return cfg_; }
+  Config GetSnapshot() const { return Snapshot(); }
   void Mutate(void (*fn)(Config&, void*), void* user);
   bool ApplyPatch(const Json& patches, std::string* err);  // array of {path:[...], value:...}
   Effective Resolve(const std::string& folderId, const std::string& itemId) const;
   bool AddFolder(const std::string& absPathUtf8, std::string* err);
   void RemoveFolder(const std::string& folderId);
-  uint64_t Revision() const { return rev_; }
+  uint64_t Revision() const;
 
  private:
+  mutable std::mutex mu_;
   Config cfg_;
   uint64_t rev_ = 0;
 };

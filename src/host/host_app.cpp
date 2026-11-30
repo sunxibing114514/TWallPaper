@@ -1,6 +1,7 @@
 #include "host_app.h"
 
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shellapi.h>
 #include <wtsapi32.h>
 
@@ -18,6 +19,7 @@ namespace {
 constexpr wchar_t kHostClass[] = L"TWallPaperHostWnd";
 constexpr UINT WM_APP_RUN = WM_APP + 1;
 constexpr UINT_PTR kRotationTimerId = 1;
+constexpr UINT_PTR kPerfTimerId = 2;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"TWallPaper";
 
@@ -28,6 +30,18 @@ struct EventPack {
 void PostPack(HWND hwnd, std::function<void()> fn) {
   auto* p = new EventPack{std::move(fn)};
   if (!PostMessageW(hwnd, WM_APP_RUN, 0, reinterpret_cast<LPARAM>(p))) delete p;
+}
+
+bool WatchConfigEqual(const Config& a, const Config& b) {
+  if (a.watchEnabled != b.watchEnabled || a.watchDebounceMs != b.watchDebounceMs) return false;
+  if (a.folders.size() != b.folders.size()) return false;
+  for (size_t i = 0; i < a.folders.size(); ++i) {
+    const auto& x = a.folders[i];
+    const auto& y = b.folders[i];
+    if (x.id != y.id || x.path != y.path || x.enabled != y.enabled || x.watchEnabled != y.watchEnabled)
+      return false;
+  }
+  return true;
 }
 
 std::wstring SettingsExePath() {
@@ -95,17 +109,7 @@ bool HostApp::Init() {
   caps_ = ProbeMediaCaps(&d3d_);
   monitors_.Refresh();
 
-  engine_ = std::make_unique<Engine>(Engine::Deps{&cfg_, &d3d_, &mounter_, &monitors_,
-                                                  library_.get(),
-                                                  [this] {
-                                                    if (hwnd_)
-                                                      PostPack(hwnd_, [this] { ShowNext(false); });
-                                                  }});
-
-  MountDesktop();
-  engine_->Start();
-  engine_->SetEnabled(cfg_.GetSnapshot().wallpaperEnabled);
-
+  // Library first: the engine keeps the raw pointer for its whole lifetime.
   library_ = std::make_unique<Library>(cfg_, [this](const std::string& kind) {
     if (hwnd_)
       PostPack(hwnd_, [this, kind] {
@@ -116,6 +120,19 @@ bool HostApp::Init() {
         UpdateTrayState();
       });
   });
+
+  engine_ = std::make_unique<Engine>(Engine::Deps{&cfg_, &d3d_, &mounter_, &monitors_,
+                                                  library_.get(),
+                                                  [this] {
+                                                    if (hwnd_)
+                                                      PostPack(hwnd_, [this] { ShowNext(false); });
+                                                  }});
+
+  MountDesktop();
+  engine_->Start();
+  appliedEnabled_ = cfg_.GetSnapshot().wallpaperEnabled;
+  engine_->SetEnabled(appliedEnabled_);
+
   library_->Start();
 
   StartWatching();
@@ -123,12 +140,7 @@ bool HostApp::Init() {
   if (cfg_.GetSnapshot().trayIconEnabled) tray_.Add(hwnd_, nullptr, L"TWallPaper");
 
   power_ = std::make_unique<PowerMonitor>();
-  power_->Start(hwnd_, [this] {
-    if (!engine_) return;
-    engine_->SetPaused(power_->shouldPause(), power_->displayOff() ? "display-off"
-                                                                  : "fullscreen/lock");
-    engine_->SetLowPower(power_->onBattery());
-  });
+  power_->Start(hwnd_, [this] { UpdatePowerState(); });
 
   ipc_ = std::make_unique<IpcServer>();
   ipc_->Start(
@@ -145,6 +157,7 @@ bool HostApp::Init() {
             lastSessionId_ = sid;
             ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
             ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
+            if (!perfTimer_) perfTimer_ = SetTimer(hwnd_, kPerfTimerId, 1000, nullptr);
           } else {
             LOGI("settings session %d gone", sid);
           }
@@ -165,14 +178,19 @@ void HostApp::Shutdown() {
   if (shuttingDown_) return;
   shuttingDown_ = true;
   StopWatching();
-  if (rotationTimer_ && hwnd_) KillTimer(hwnd_, kRotationTimerId);
+  if (hwnd_) {
+    if (rotationTimer_) KillTimer(hwnd_, kRotationTimerId);
+    if (perfTimer_) KillTimer(hwnd_, (UINT_PTR)kPerfTimerId);
+  }
   rotationTimer_ = 0;
+  perfTimer_ = 0;
   if (power_) power_->Stop();
   if (ipc_) ipc_->Stop();
   if (engine_) engine_->Stop();
   if (library_) library_->Stop();
   tray_.Remove();
   mounter_.Unmount();
+  RestoreUserWallpaper();
   d3d_.Destroy();
   ShutdownMf();
 }
@@ -185,6 +203,8 @@ bool HostApp::MountDesktop() {
     return true;
   }
   LOGE("desktop mount failed: %s", err.c_str());
+  // We are about to overwrite the user's wallpaper: remember it so quitting puts it back.
+  SaveUserWallpaperOnce();
   // Degrade: static wallpaper using the cached thumbnail of the current item (never a media copy).
   bool ok = false;
   if (!currentId_.empty()) {
@@ -205,6 +225,34 @@ bool HostApp::MountDesktop() {
   }
   tray_.SetTip(L"TWallPaper - 已降级为静态壁纸（当前系统不支持注入）");
   return false;
+}
+
+void HostApp::SaveUserWallpaperOnce() {
+  if (haveSavedWallpaper_) return;
+  ComPtr<IDesktopWallpaper> dw;
+  if (FAILED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(dw.put()))))
+    return;
+  LPWSTR current = nullptr;
+  if (SUCCEEDED(dw->GetWallpaper(nullptr, &current)) && current) {
+    savedWallpaper_ = current;
+    CoTaskMemFree(current);
+    haveSavedWallpaper_ = true;
+    LOGI("saved the desktop wallpaper for restore on exit");
+  }
+}
+
+void HostApp::RestoreUserWallpaper() {
+  if (!haveSavedWallpaper_) return;
+  ComPtr<IDesktopWallpaper> dw;
+  if (SUCCEEDED(CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL,
+                                 IID_PPV_ARGS(dw.put())))) {
+    if (savedWallpaper_.empty())
+      dw->SetWallpaper(nullptr, L"");
+    else
+      dw->SetWallpaper(nullptr, savedWallpaper_.c_str());
+    LOGI("restored the user's wallpaper");
+  }
+  haveSavedWallpaper_ = false;
 }
 
 void HostApp::RemountDesktop() {
@@ -302,14 +350,18 @@ void HostApp::ShowItemById(const std::string& id, bool fade) {
 
 void HostApp::ApplyEnabled(bool on) {
   if (!engine_) return;
+  const bool wasOn = appliedEnabled_;
+  appliedEnabled_ = on;
   engine_->SetEnabled(on);
   if (on) {
     if (!mounter_.mounted()) MountDesktop();
-    if (!currentId_.empty()) {
+    // Only reload the media on a real off->on transition. Reloading on every config patch made
+    // dragging a slider restart the video a dozen times per second.
+    if (!wasOn && !currentId_.empty()) {
       MediaItem it;
       if (library_ && library_->Find(currentId_, &it)) engine_->ShowItem(it, true);
     }
-  } else {
+  } else if (mounter_.mounted()) {
     mounter_.Unmount();
   }
   BroadcastEvent("wallpaper_state", Json(on));
@@ -325,6 +377,24 @@ void HostApp::UpdateRotationTimer() {
   if (!snap.rotation.enabled || rotationPaused_ || !snap.wallpaperEnabled || !hwnd_) return;
   UINT ms = (UINT)std::clamp<int64_t>((int64_t)snap.rotation.intervalSec * 1000, 5000, 86400000);
   rotationTimer_ = SetTimer(hwnd_, kRotationTimerId, ms, nullptr);
+}
+
+// Honours the per-item power switches from the config instead of always pausing.
+void HostApp::UpdatePowerState() {
+  if (!engine_ || !power_) return;
+  const Config snap = cfg_.GetSnapshot();
+  bool pause = false;
+  const char* reason = "power";
+  if (snap.power.stopOnLock && (power_->displayOff() || power_->sessionLocked())) {
+    pause = true;
+    reason = power_->displayOff() ? "display-off" : "session-lock";
+  }
+  if (snap.power.pauseOnFullscreen && power_->fullscreenExclusive()) {
+    pause = true;
+    reason = "fullscreen";
+  }
+  engine_->SetPaused(pause, reason);
+  engine_->SetLowPower(power_->onBattery());
 }
 
 void HostApp::UpdateTrayState() {
@@ -419,33 +489,40 @@ Json HostApp::BuildSnapshot() {
       o.Set("isVideo", it.isVideo);
       o.Set("enabled", it.enabled);
       o.Set("missing", it.missing);
-      o.Set("hasThumb", library_->HasThumb(it));
+      const bool hasThumb = library_->HasThumb(it);
+      o.Set("hasThumb", hasThumb);
+      // The settings process runs on the same machine, so it can load the cached thumbnail file
+      // directly (no image data over the pipe).
+      if (hasThumb) o.Set("thumb", Narrow(library_->ThumbPathFor(it)));
       items.Push(std::move(o));
     }
   }
   p.Set("items", items);
 
-  if (engine_) {
-    engine_->PollProcessStats();
-    Engine::Status st = engine_->GetStatus();
-    Json perf = Json::MakeObject();
-    perf.Set("cpuPct", st.cpuPct);
-    perf.Set("wsMb", (int)st.workingSetMb);
-    perf.Set("handles", st.handles);
-    perf.Set("fps", st.fps);
-    perf.Set("decodeMode", st.decodeMode);
-    perf.Set("hwDecode", st.hwDecode);
-    perf.Set("topology", st.topology);
-    perf.Set("mountLevel", st.mountLevel);
-    perf.Set("paused", st.paused);
-    perf.Set("nowPlaying", st.itemName);
-    perf.Set("error", st.error);
-    perf.Set("watchHandles", (int)watchers_.size());
-    p.Set("perf", perf);
-  }
+  if (engine_) p.Set("perf", BuildPerf());
   p.Set("rotationPaused", rotationPaused_);
   p.Set("nowPlaying", currentId_);
   return p;
+}
+
+Json HostApp::BuildPerf() {
+  Json perf = Json::MakeObject();
+  if (!engine_) return perf;
+  engine_->PollProcessStats();
+  Engine::Status st = engine_->GetStatus();
+  perf.Set("cpuPct", st.cpuPct);
+  perf.Set("wsMb", (int)st.workingSetMb);
+  perf.Set("handles", st.handles);
+  perf.Set("fps", st.fps);
+  perf.Set("decodeMode", st.decodeMode);
+  perf.Set("hwDecode", st.hwDecode);
+  perf.Set("topology", st.topology);
+  perf.Set("mountLevel", st.mountLevel);
+  perf.Set("paused", st.paused);
+  perf.Set("nowPlaying", st.itemName);
+  perf.Set("error", st.error);
+  perf.Set("watchHandles", (int)watchers_.size());
+  return perf;
 }
 
 void HostApp::BroadcastSnapshot() {
@@ -599,8 +676,8 @@ void HostApp::ImportFiles(const std::string& folderId, const std::vector<std::st
   req.conflict = conflict.empty() ? snap.importConflictPolicy : conflict;
   for (const auto& f : utf8Files) req.files.push_back(Utf8ToWide(f));
   const std::string jobId = req.jobId;
-  importer_.Start(
-      std::move(req),
+  if (!importer_.Start(
+          std::move(req),
       [this](const std::string& job, int done, int total, const std::wstring& file, bool ok,
              const std::string& err) {
         Json p = Json::MakeObject();
@@ -622,7 +699,10 @@ void HostApp::ImportFiles(const std::string& folderId, const std::vector<std::st
           library_->RescanAsync();  // fallback sweep; the watcher is the primary path
           library_->OnFileChanged(folderId, {});
         }
-      });
+      })) {
+    BroadcastEvent("error", Json("已有导入任务在进行中，请等待完成"));
+    return;
+  }
   BroadcastEvent("import_started", Json(jobId));
 }
 
@@ -638,6 +718,7 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
     return;
   }
   if (type == "patch_config") {
+    const Config before = cfg_.GetSnapshot();
     std::string err;
     if (!cfg_.ApplyPatch(msg["payload"]["patches"], &err)) {
       Json p = Json::MakeObject();
@@ -646,18 +727,26 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
       ipc_->Send(sid, IpcMake("ack", p));
       return;
     }
-    SaveConfig();
     const Config snap = cfg_.GetSnapshot();
-    if (snap.autostart) SetAutostartReg(true);
-    else SetAutostartReg(false);
-    if (snap.trayIconEnabled && !tray_.Add(hwnd_, nullptr, L"TWallPaper")) {
-      /* already added is fine */
+    SaveConfig();
+    // Only redo the expensive work for the fields that actually changed. A slider drag sends a
+    // patch per mouse move; rebuilding watchers and restarting the decoder for each one is what
+    // made the panel feel like it was fighting the Host.
+    if (snap.autostart != before.autostart) SetAutostartReg(snap.autostart);
+    if (snap.trayIconEnabled != before.trayIconEnabled) {
+      if (snap.trayIconEnabled)
+        tray_.Add(hwnd_, nullptr, L"TWallPaper");
+      else
+        tray_.Remove();
     }
-    if (!snap.trayIconEnabled) tray_.Remove();
-    ApplyEnabled(snap.wallpaperEnabled);
-    UpdateRotationTimer();
+    if (snap.wallpaperEnabled != before.wallpaperEnabled) {
+      ApplyEnabled(snap.wallpaperEnabled);
+      UpdateRotationTimer();
+    }
+    if (!WatchConfigEqual(before, snap)) ReloadWatchers();
     if (engine_) engine_->OnConfigChanged();
-    ReloadWatchers();
+    RebuildPlaylist();
+    UpdateTrayState();
     BroadcastSnapshot();
     ipc_->Send(sid, IpcMake("ack", Json(true)));
     return;
@@ -688,12 +777,32 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_TIMER:
-      if (wp == kRotationTimerId) ShowNext(false);
-      return 0;
+      if (wp == kRotationTimerId) {
+        ShowNext(false);
+        return 0;
+      }
+      if (wp == kPerfTimerId) {
+        // Light 1 Hz telemetry for the performance page; stops as soon as the UI disconnects.
+        if (ipc_ && ipc_->sessionCount() > 0) {
+          ipc_->Broadcast(IpcMake("perf", BuildPerf()));
+        } else if (perfTimer_) {
+          KillTimer(h, (UINT_PTR)kPerfTimerId);
+          perfTimer_ = 0;
+        }
+        return 0;
+      }
+      break;
     case Tray::kCallbackMsg: {
       const UINT ev = LOWORD(lp);
       if (ev == NIN_SELECT || ev == WM_LBUTTONUP || ev == NIN_KEYSELECT) {
-        OpenSettings();
+        // Some shells deliver NIN_SELECT *and* the legacy WM_LBUTTONUP: debounce so we never spawn
+        // two settings processes for one click.
+        static ULONGLONG lastClick = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now - lastClick > 500) {
+          lastClick = now;
+          OpenSettings();
+        }
       } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
         POINT pt;
         GetCursorPos(&pt);
@@ -757,15 +866,13 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_POWERBROADCAST:
       if (power_) {
         power_->HandlePowerBroadcast(wp, lp);
-        if (engine_)
-          engine_->SetPaused(power_->shouldPause(),
-                             power_->displayOff() ? "display-off" : "fullscreen/lock");
+        UpdatePowerState();
       }
       return TRUE;
     case WM_WTSSESSION_CHANGE:
       if (power_) {
         power_->HandleSessionChange(wp);
-        if (engine_) engine_->SetPaused(power_->shouldPause(), "session-lock");
+        UpdatePowerState();
       }
       return 0;
     case WM_COPYDATA: {

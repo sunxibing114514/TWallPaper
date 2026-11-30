@@ -46,11 +46,13 @@ class HostApp {
   void SetAutostartReg(bool on);
   void UpdateRotationTimer();
   void UpdateTrayState();
+  void UpdatePowerState();
   void ApplyEnabled(bool on);
   void RebuildPlaylist();
   void BroadcastSnapshot();
   void BroadcastEvent(const char* kind, const Json& data);
   Json BuildSnapshot();
+  Json BuildPerf();
   Json BuildWelcome();
   void HandleIpc(int sessionId, const Json& msg);
   void HandleCommand(int sessionId, const std::string& name, const Json& args);
@@ -58,6 +60,8 @@ class HostApp {
   void PostEvent(std::function<void()> fn);
   void ImportFiles(const std::string& folderId, const std::vector<std::string>& utf8Files,
                    const std::string& mode, const std::string& conflict);
+  void SaveUserWallpaperOnce();
+  void RestoreUserWallpaper();
 
   HINSTANCE inst_ = nullptr;
   HWND hwnd_ = nullptr;
@@ -80,7 +84,11 @@ class HostApp {
   bool rotationPaused_ = false;
   std::string currentId_;
   UINT_PTR rotationTimer_ = 0;
+  UINT_PTR perfTimer_ = 0;
   int lastSessionId_ = 0;
+  bool appliedEnabled_ = false;      // last value pushed to the engine
+  bool haveSavedWallpaper_ = false;  // we touched HKCU/desktop wallpaper -> must restore on exit
+  std::wstring savedWallpaper_;
 };
 
 }  // namespace tw

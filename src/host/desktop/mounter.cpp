@@ -68,6 +68,7 @@ bool WallWindow::Create(const MonitorInfo& m, bool layered, bool nodirBit) {
   mon_ = m;
   w_ = (UINT)(m.rect.right - m.rect.left);
   h_ = (UINT)(m.rect.bottom - m.rect.top);
+  if (w_ == 0 || h_ == 0) return false;
   DWORD ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
   if (layered) ex |= WS_EX_LAYERED;
   if (nodirBit) ex |= WS_EX_NOREDIRECTIONBITMAP;
@@ -92,9 +93,16 @@ bool WallWindow::Attach(HWND parent, HWND insertAfter) {
   style &= ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME);
   style |= WS_CHILD | WS_VISIBLE;
   SetWindowLongPtrW(hwnd_, GWL_STYLE, style);
-  if (SetParent(hwnd_, parent) == nullptr && GetLastError() != 0) {
-    LOGE("SetParent failed %lu", GetLastError());
-    return false;
+  // SetParent returns the *previous* parent, i.e. NULL for our still-top-level window, so success and
+  // failure both look like NULL. Reset the last error first and only fail on a real error code.
+  SetLastError(0);
+  HWND prev = SetParent(hwnd_, parent);
+  if (prev == nullptr) {
+    const DWORD e = GetLastError();
+    if (e != 0) {
+      LOGE("SetParent failed %lu", e);
+      return false;
+    }
   }
   // Convert the monitor rect from screen space to parent-client space.
   RECT r = mon_.rect;
@@ -107,8 +115,7 @@ bool WallWindow::Attach(HWND parent, HWND insertAfter) {
 bool WallWindow::CreateSwapchain(D3dDevice& d3d, bool flip) {
   ComPtr<IDXGIFactory2> factory;
   ComPtr<IDXGIAdapter> adapter;
-  d3d.dxgi()->GetAdapter(adapter.put());
-  if (!adapter) return false;
+  if (!d3d.dxgi() || FAILED(d3d.dxgi()->GetAdapter(adapter.put())) || !adapter) return false;
   if (FAILED(adapter->GetParent(__uuidof(IDXGIFactory2), factory.put_void()))) return false;
 
   DXGI_SWAP_CHAIN_DESC1 d{};
@@ -174,7 +181,8 @@ void WallWindow::Destroy() {
   bb_.reset();
   swap_.reset();
   if (hwnd_) {
-    SetParent(hwnd_, nullptr);
+    // Detach from the shell first so DestroyWindow cannot leave a child entry behind in WorkerW.
+    if (GetParent(hwnd_)) SetParent(hwnd_, nullptr);
     DestroyWindow(hwnd_);
     hwnd_ = nullptr;
   }
@@ -184,9 +192,10 @@ bool WallMounter::BuildWindows(D3dDevice& d3d, const std::vector<MonitorInfo>& m
                                bool nodirBit, bool flip, bool dcomp, HWND parent,
                                HWND insertAfter, std::string* err) {
   windows_.clear();
-  windows_.resize(monitors.size());
+  windows_.reserve(monitors.size());
   for (size_t i = 0; i < monitors.size(); ++i) {
-    auto& w = windows_[i];
+    windows_.emplace_back();
+    auto& w = windows_.back();
     if (!w.Create(monitors[i], layered, nodirBit) || !w.Attach(parent, insertAfter)) {
       if (err) *err = "window create/attach failed";
       windows_.clear();
@@ -222,7 +231,11 @@ bool WallMounter::MountRaised(D3dDevice& d3d, bool flip, bool dcomp, HWND parent
 }
 
 bool WallMounter::Mount(D3dDevice& d3d, const std::vector<MonitorInfo>& monitors, std::string* err) {
-  Unmount();
+  std::lock_guard<std::mutex> lk(mu_);
+  windows_.clear();
+  level_ = MountLevel::None;
+  parent_ = nullptr;
+
   monitors_ = monitors;
   probe_ = ProbeTopology();
   topo_ = probe_.topo;
@@ -278,11 +291,14 @@ bool WallMounter::MountClassic(D3dDevice& d3d, const std::vector<MonitorInfo>& m
   while (workerChild && !IsExplorerWindow(workerChild))
     workerChild = FindWindowExW(progman, workerChild, L"WorkerW", nullptr);
   if (workerChild) candidates.push_back(workerChild);
-  candidates.push_back(progman);  // last resort; verified visually by the caller
+  // Reparenting into Progman while SHELLDLL_DefView lives there covers the icons with our surface
+  // (a black desktop that looks like a broken machine). Only use it when there is no DefView at all,
+  // i.e. a shell we do not recognise; otherwise it is better to fall through to the static fallback.
+  if (!p.defView || !p.defUnderProgman) candidates.push_back(progman);
 
   for (HWND cand : candidates) {
     if (!BuildWindows(d3d, monitors, false, false, false, false, cand, HWND_BOTTOM, err)) continue;
-    // Verify: ours must be a visible child that actually covers its monitor.
+    // Verify: ours must be a visible child that is still parented to the candidate.
     bool ok = true;
     for (auto& w : windows_) {
       if (!IsWindowVisible(w.hwnd()) || GetParent(w.hwnd()) != cand) {
@@ -303,12 +319,14 @@ bool WallMounter::MountClassic(D3dDevice& d3d, const std::vector<MonitorInfo>& m
 }
 
 void WallMounter::Unmount() {
+  std::lock_guard<std::mutex> lk(mu_);
   windows_.clear();
   level_ = MountLevel::None;
   parent_ = nullptr;
 }
 
 bool WallMounter::ParentAlive() const {
+  std::lock_guard<std::mutex> lk(mu_);
   if (!IsDynamicLevel(level_)) return false;
   if (!parent_ || !IsWindow(parent_)) return false;
   for (const auto& w : windows_)
@@ -317,6 +335,7 @@ bool WallMounter::ParentAlive() const {
 }
 
 void WallMounter::Escalate() {
+  std::lock_guard<std::mutex> lk(mu_);
   startLevel_ = std::min(6, startLevel_ + 1);
   LOGW("mount escalate -> startLevel=%d", startLevel_);
 }
@@ -333,6 +352,7 @@ bool WallMounter::ApplyStaticFallback(const std::wstring& imageUtf16, std::strin
     if (err) *err = "SetWallpaper failed";
     return false;
   }
+  std::lock_guard<std::mutex> lk(mu_);
   level_ = MountLevel::Static;
   LOGI("static fallback applied");
   return true;
@@ -345,6 +365,7 @@ void WallMounter::ApplySolidFallback(COLORREF rgb) {
     dw->SetWallpaper(nullptr, L"");
     dw->SetBackgroundColor(RGB(GetRValue(rgb), GetGValue(rgb), GetBValue(rgb)));
   }
+  std::lock_guard<std::mutex> lk(mu_);
   level_ = MountLevel::Solid;
 }
 

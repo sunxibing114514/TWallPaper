@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include "common/config.h"
 #include "common/ipc.h"
@@ -24,6 +25,9 @@ namespace {
 constexpr wchar_t kClass[] = L"TWallPaperSettings";
 constexpr UINT WM_APP_IPC = WM_APP + 60;
 constexpr UINT_PTR kAnimTimer = 1;
+constexpr UINT_PTR kPatchTimer = 2;
+constexpr size_t kMaxThumbs = 200;
+constexpr UINT kThumbMaxDim = 320;
 constexpr float kRailW = 236.0f;
 constexpr float kTopH = 64.0f;
 constexpr float kPad = 28.0f;
@@ -171,7 +175,88 @@ void App::Toast(const std::wstring& text) {
   KickAnimation();
 }
 
-void App::SendPatch(const Json& patches) { ipc_.Patch(patches); }
+namespace {
+// Applies {path:[...], value:...} patches to a JSON tree (same semantics as ConfigStore).
+void PatchJson(Json& root, const Json& patches) {
+  const auto* arr = patches.arrayPtr();
+  if (!arr) return;
+  for (const auto& p : *arr) {
+    const auto* path = p["path"].arrayPtr();
+    if (!path || path->empty()) continue;
+    Json* cur = &root;
+    for (size_t i = 0; i + 1 < path->size() && cur; ++i) {
+      const std::string key = (*path)[i].AsString();
+      if (cur->IsArray()) {
+        const bool numeric =
+            !key.empty() && key.find_first_not_of("0123456789") == std::string::npos;
+        if (numeric) {
+          const size_t idx = (size_t)atoi(key.c_str());
+          cur = idx < cur->Size() ? &(*cur)[idx] : nullptr;
+        } else {
+          Json* found = nullptr;
+          for (size_t j = 0; j < cur->Size(); ++j)
+            if ((*cur)[j]["id"].AsString() == key) {
+              found = &(*cur)[j];
+              break;
+            }
+          cur = found;
+        }
+      } else {
+        cur = &(*cur)[key];
+      }
+    }
+    if (!cur) continue;
+    const std::string leaf = path->back().AsString();
+    if (cur->IsArray())
+      *cur = p["value"];
+    else
+      (*cur)[leaf] = p["value"];
+  }
+}
+}  // namespace
+
+void App::ApplyLocalPatch(const Json& patches) {
+  Json root = state_.cfg.ToJson();
+  PatchJson(root, patches);
+  Config next = Config::FromJson(root);
+  next.Normalize();
+  state_.cfg = std::move(next);
+}
+
+void App::SendPatch(const Json& patches) {
+  ApplyLocalPatch(patches);
+  const auto* arr = patches.arrayPtr();
+  if (arr) {
+    if (!pendingPatches_.IsArray()) pendingPatches_ = Json::MakeArray();
+    for (const auto& p : *arr) pendingPatches_.Push(p);
+  }
+  const ULONGLONG now = GetTickCount64();
+  if (now - lastPatchSent_ >= 90) {
+    FlushPatches();
+    return;
+  }
+  // A drag sends a patch per mouse move; coalesce them into ~11 Hz so the Host is not asked to
+  // rewrite config.json and rebuild the playlist 60 times a second.
+  if (!patchTimer_) patchTimer_ = SetTimer(hwnd_, kPatchTimer, 60, nullptr);
+}
+
+void App::FlushPatches() {
+  if (patchTimer_) {
+    KillTimer(hwnd_, kPatchTimer);
+    patchTimer_ = 0;
+  }
+  if (!pendingPatches_.IsArray() || pendingPatches_.Size() == 0) return;
+  ipc_.Patch(pendingPatches_);
+  pendingPatches_ = Json::MakeArray();
+  lastPatchSent_ = GetTickCount64();
+}
+
+void App::ReleaseThumbs() {
+  for (auto& kv : thumbs_)
+    if (kv.second) kv.second->Release();
+  thumbs_.clear();
+  thumbOrder_.clear();
+}
 
 void App::Command(const char* name, Json args) { ipc_.Command(name, args); }
 
@@ -365,12 +450,38 @@ ID2D1Bitmap* App::Thumb(const std::wstring& path) {
     thumbs_[path] = nullptr;
     return nullptr;
   }
+  // Downscale before handing the pixels to D2D: a 4K photo in a 150px cell otherwise costs ~32 MB
+  // of surface per item and stalls the paint.
+  ComPtr<IWICBitmapSource> src;
+  src.attach(conv.detach());
+  UINT sw = 0, sh = 0;
+  src->GetSize(&sw, &sh);
+  if (sw > kThumbMaxDim || sh > kThumbMaxDim) {
+    ComPtr<IWICBitmapScaler> scaler;
+    if (SUCCEEDED(wic_->CreateBitmapScaler(scaler.put())) &&
+        SUCCEEDED(scaler->Initialize(src.get(), std::min(kThumbMaxDim, sw),
+                                     std::min(kThumbMaxDim, sh),
+                                     WICBitmapInterpolationModeFant))) {
+      src.reset();
+      src.attach(scaler.detach());
+    }
+  }
   ID2D1Bitmap* bmp = nullptr;
-  if (FAILED(rt_->CreateBitmapFromWicBitmap(conv.get(), nullptr, &bmp))) {
+  if (FAILED(rt_->CreateBitmapFromWicBitmap(src.get(), nullptr, &bmp))) {
     thumbs_[path] = nullptr;
     return nullptr;
   }
+  // Bounded FIFO: scrolling a 5000-item library must not accumulate 5000 bitmaps.
+  while (thumbOrder_.size() >= kMaxThumbs) {
+    auto old = thumbs_.find(thumbOrder_.front());
+    if (old != thumbs_.end()) {
+      if (old->second) old->second->Release();
+      thumbs_.erase(old);
+    }
+    thumbOrder_.erase(thumbOrder_.begin());
+  }
   thumbs_[path] = bmp;
+  thumbOrder_.push_back(path);
   return bmp;
 }
 
@@ -452,6 +563,7 @@ void App::OnDrop(HDROP drop) {
 }
 
 void App::RequestClose() {
+  FlushPatches();  // never lose the last edit (e.g. a slider released during close)
   if (state_.cfg.closeUiBehavior == "exit_all") Command("quit_host", Json::MakeObject());
   DestroyWindow(hwnd_);
 }
@@ -482,6 +594,9 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             state_.welcome = jmsg["payload"];
           } else if (type == "event") {
             OnEvent(jmsg);
+          } else if (type == "perf") {
+            state_.snapshot["perf"] = jmsg["payload"];
+            if (page_ == kPagePerformance) InvalidateRect(h, nullptr, FALSE);
           } else if (type == "ack") {
             if (!jmsg["payload"]["ok"].AsBool(true)) {
               Toast(L"操作失败");
@@ -516,9 +631,8 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       RECT* r = reinterpret_cast<RECT*>(lp);
       SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
                    SWP_NOZORDER | SWP_NOACTIVATE);
-      for (auto& kv : thumbs_)
-        if (kv.second) kv.second->Release();
-      thumbs_.clear();
+      ReleaseThumbs();
+      ui_.resetFormatCache();
       rt_.reset();
       InitGraphics();
       return 0;
@@ -544,6 +658,7 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       input_.released = true;
       input_.x = (float)GET_X_LPARAM(lp);
       input_.y = (float)GET_Y_LPARAM(lp);
+      FlushPatches();  // commit the final slider value immediately
       KickAnimation();
       return 0;
     case WM_MOUSEWHEEL: {
@@ -561,6 +676,10 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
       if (wp == kAnimTimer) {
         InvalidateRect(h, nullptr, FALSE);
+        return 0;
+      }
+      if (wp == kPatchTimer) {
+        FlushPatches();
         return 0;
       }
       break;

@@ -36,6 +36,9 @@ class App {
   void OnSnapshot(const Json& msg);
   void OnEvent(const Json& msg);
   void SendPatch(const Json& patches);
+  void FlushPatches();
+  void ApplyLocalPatch(const Json& patches);  // optimistic update so sliders never snap back
+  void ReleaseThumbs();
   void Command(const char* name, Json args);
   void Toast(const std::wstring& text);
   ID2D1Bitmap* Thumb(const std::wstring& path);
@@ -68,6 +71,10 @@ class App {
   POINT dragStart_{};
   RECT dragRect_{};
   std::map<std::wstring, ID2D1Bitmap*> thumbs_;
+  std::vector<std::wstring> thumbOrder_;  // FIFO eviction order (bounded cache)
+  Json pendingPatches_;
+  UINT_PTR patchTimer_ = 0;
+  ULONGLONG lastPatchSent_ = 0;
   std::wstring pendingToast_;
   ULONGLONG toastUntil_ = 0;
   bool closeAfterQuit_ = false;

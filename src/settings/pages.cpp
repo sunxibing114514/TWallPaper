@@ -268,11 +268,10 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
   if (items.empty()) {
     ui.text({x, cy, x + w, cy + 40}, L"该文件夹内没有可用的图片或视频。", 13, pal.onSurfaceVariant);
     cy += 44;
+  } else if (col != 0) {
+    cy += cell + 46 + gap;  // finish the last partial row
   }
-  if (!items.empty()) {
-    if (col != 0) cy += cell + 46 + gap;
-    p.y = cy + 8;
-  }
+  p.y = cy + 8;
 
   p.section(L"文件夹级覆盖");
   int fitSel = 0;
@@ -366,12 +365,10 @@ float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
   Pager p{ui, pal, st, act, x, y, w, page * 1000};
   p.title(L"播放与画质", L"总开关、音量、分辨率/帧率上限、硬解与省电策略。");
 
+  // One patch is enough: the Host's patch handler already applies the master switch (and does the
+  // heavy mount/unmount work only when this field actually changed).
   bool wall = st.cfg.wallpaperEnabled;
-  if (p.switchRow(L"壁纸总开关", L"关闭后立即停止解码、释放 GPU 纹理", wall, {"wallpaperEnabled"})) {
-    Json a = Json::MakeObject();
-    a.Set("value", wall);
-    act.command("set_wallpaper_enabled", a);
-  }
+  p.switchRow(L"壁纸总开关", L"关闭后立即停止解码、释放 GPU 纹理", wall, {"wallpaperEnabled"});
 
   bool mute = st.cfg.playback.mute;
   p.switchRow(L"静音", L"默认静音；关闭后启用音频管线", mute, {"playback", "mute"});
@@ -596,18 +593,24 @@ float AboutPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, flo
   if (ui.button(p.id(), {x, by, x + 130, by + 40}, L"导出配置", BtnStyle::Tonal))
     act.command("export_config", Json::MakeObject());
   if (ui.button(p.id(), {x + 142, by, x + 272, by + 40}, L"从剪贴板导入", BtnStyle::Text)) {
+    std::wstring clip;
     if (OpenClipboard(nullptr)) {
       HANDLE h = GetClipboardData(CF_UNICODETEXT);
       if (h) {
         auto* txt = static_cast<wchar_t*>(GlobalLock(h));
         if (txt) {
-          Json a = Json::MakeObject();
-          a.Set("text", Narrow(txt));
-          act.command("import_config", a);
+          clip = txt;
           GlobalUnlock(h);
         }
       }
       CloseClipboard();
+    }
+    if (clip.empty()) {
+      act.toast(L"剪贴板里没有配置文本");
+    } else {
+      Json a = Json::MakeObject();
+      a.Set("text", Narrow(clip));
+      act.command("import_config", a);
     }
   }
   if (ui.button(p.id(), {x + 284, by, x + 424, by + 40}, L"恢复默认", BtnStyle::Text))

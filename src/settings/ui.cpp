@@ -15,6 +15,7 @@ bool Ui::init(ID2D1Factory* d2d, IDWriteFactory* dw, const std::wstring& fontFam
   d2d_ = d2d;
   dw_ = dw;
   font_ = fontFamily;
+  resetFormatCache();
   if (FAILED(dw_->CreateTextFormat(font_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f,
                                    L"zh-CN", &baseFmt_)))
@@ -30,6 +31,16 @@ void Ui::begin(ID2D1HwndRenderTarget* rt, const Palette& pal, Input in, float dt
   scale_ = scale;
   focusOrder_.clear();
   clips_.clear();
+}
+
+void Ui::resetFormatCache() {
+  for (auto& kv : fmtCache_)
+    if (kv.second) kv.second->Release();
+  fmtCache_.clear();
+  if (baseFmt_) {
+    baseFmt_->Release();
+    baseFmt_ = nullptr;
+  }
 }
 
 IDWriteTextFormat* Ui::format(float size, int align, bool wrap) {
@@ -72,9 +83,11 @@ void Ui::stroke(Rect r, float radius, D2D1_COLOR_F color, float width) {
 
 void Ui::text(Rect r, const std::wstring& s, float size, D2D1_COLOR_F color, int align, bool wrap) {
   if (!rt_ || s.empty()) return;
+  IDWriteTextFormat* fmt = format(size, align, wrap);
+  if (!fmt) return;
   ComPtr<ID2D1SolidColorBrush> brush;
   if (FAILED(rt_->CreateSolidColorBrush(color, brush.put()))) return;
-  rt_->DrawText(s.c_str(), (UINT32)s.size(), format(size, align, wrap),
+  rt_->DrawText(s.c_str(), (UINT32)s.size(), fmt,
                 D2D1::RectF(r.l, r.t, r.r, r.b), brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 

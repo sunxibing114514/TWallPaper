@@ -37,6 +37,8 @@ class Ui {
  public:
   bool init(ID2D1Factory* d2d, IDWriteFactory* dw, const std::wstring& fontFamily);
   void begin(ID2D1HwndRenderTarget* rt, const Palette& pal, Input in, float dt, float scale);
+  // Releases the cached IDWriteTextFormats (they bake the DPI scale at creation time).
+  void resetFormatCache();
   void end();
 
   void pushClip(Rect r);

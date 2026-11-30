@@ -336,10 +336,6 @@ void Config::Normalize() {
     if (!dup) fs.push_back(f);
   }
   folders.swap(fs);
-  for (auto& it : items) {
-    if (it.folderId.empty()) continue;
-    it.enabled = it.enabled;
-  }
 }
 
 bool ConfigStore::Load(std::string* err) {
@@ -348,9 +344,12 @@ bool ConfigStore::Load(std::string* err) {
   if (!ok || text.empty()) {
     text = ReadAll(ConfigPath() + L".bak", &ok);
     if (!ok || text.empty()) {
-      cfg_ = Config();
-      cfg_.Normalize();
-      ++rev_;
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        cfg_ = Config();
+        cfg_.Normalize();
+        ++rev_;
+      }
       Save(nullptr);
       return true;
     }
@@ -363,6 +362,7 @@ bool ConfigStore::Load(std::string* err) {
     CopyFileW(ConfigPath().c_str(), bad.c_str(), FALSE);
     if (err) *err = "config parse error: " + perr;
     LOGE("config parse error: %s", perr.c_str());
+    std::lock_guard<std::mutex> lk(mu_);
     cfg_ = Config();
     cfg_.Normalize();
     ++rev_;
@@ -372,22 +372,37 @@ bool ConfigStore::Load(std::string* err) {
     LOGW("config schema %d newer than supported %d; reading best-effort",
          j["schemaVersion"].AsInt(), kSchema);
   }
-  cfg_ = Config::FromJson(j);
-  cfg_.schemaVersion = kSchema;
+  Config next = Config::FromJson(j);
+  next.schemaVersion = kSchema;
+  std::lock_guard<std::mutex> lk(mu_);
+  cfg_ = std::move(next);
   ++rev_;
   return true;
 }
 
 bool ConfigStore::Save(std::string* err) {
-  EnsureDir(AppDataDir());
-  std::string text = cfg_.ToJson().Dump(2);
+  std::string text;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    text = cfg_.ToJson().Dump(2);
+  }
   text += "\n";
+  EnsureDir(AppDataDir());
   return WriteAllAtomic(ConfigPath(), text, err);
 }
 
-Config ConfigStore::Snapshot() const { return cfg_; }
+Config ConfigStore::Snapshot() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return cfg_;
+}
+
+uint64_t ConfigStore::Revision() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return rev_;
+}
 
 void ConfigStore::Mutate(void (*fn)(Config&, void*), void* user) {
+  std::lock_guard<std::mutex> lk(mu_);
   fn(cfg_, user);
   cfg_.Normalize();
   ++rev_;
@@ -399,7 +414,11 @@ bool ConfigStore::ApplyPatch(const Json& patches, std::string* err) {
     if (err) *err = "patches must be an array";
     return false;
   }
-  Json root = cfg_.ToJson();
+  Json root;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    root = cfg_.ToJson();
+  }
   for (const auto& p : *arr) {
     const auto* path = p["path"].arrayPtr();
     if (!path || path->empty()) {
@@ -424,12 +443,16 @@ bool ConfigStore::ApplyPatch(const Json& patches, std::string* err) {
   }
   Config next = Config::FromJson(root);
   next.schemaVersion = kSchema;
-  cfg_ = next;
-  ++rev_;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    cfg_ = std::move(next);
+    ++rev_;
+  }
   return true;
 }
 
 Effective ConfigStore::Resolve(const std::string& folderId, const std::string& itemId) const {
+  std::lock_guard<std::mutex> lk(mu_);
   Effective e;
   e.fitMode = NormalizeFitMode(cfg_.playback.fitMode);
   e.qualityCap = cfg_.playback.qualityCap;
@@ -458,6 +481,7 @@ Effective ConfigStore::Resolve(const std::string& folderId, const std::string& i
 }
 
 bool ConfigStore::AddFolder(const std::string& absPathUtf8, std::string* err) {
+  std::lock_guard<std::mutex> lk(mu_);
   for (const auto& f : cfg_.folders) {
     if (_stricmp(f.path.c_str(), absPathUtf8.c_str()) == 0) {
       if (err) *err = "folder already added";
@@ -473,6 +497,7 @@ bool ConfigStore::AddFolder(const std::string& absPathUtf8, std::string* err) {
 }
 
 void ConfigStore::RemoveFolder(const std::string& folderId) {
+  std::lock_guard<std::mutex> lk(mu_);
   auto& fs = cfg_.folders;
   fs.erase(std::remove_if(fs.begin(), fs.end(),
                           [&](const FolderCfg& f) { return f.id == folderId; }),

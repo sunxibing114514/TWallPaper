@@ -162,6 +162,9 @@ class AudioFeeder {
     ComPtr<IMFMediaType> actual;
     if (FAILED(reader_->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_AUDIO_STREAM, actual.put())))
       return false;
+    UINT32 bits = 16;
+    if (SUCCEEDED(actual->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits)) && bits == 0) bits = 16;
+    bitsPerSample_ = bits;
     ComPtr<IMFMediaTypeHandler> handler;
     if (FAILED(streamSink_->GetMediaTypeHandler(handler.put()))) return false;
     if (FAILED(handler->SetCurrentMediaType(actual.get()))) return false;
@@ -233,11 +236,24 @@ class AudioFeeder {
         v.hVal.QuadPart = 0;
         reader_->SetCurrentPosition(GUID_NULL, v);
         PropVariantClear(&v);
+        // Let the sink drain instead of hammering it with a fresh pass.
+        WaitForSingleObject(stop_, 10);
         continue;
       }
-      if (!sample) continue;
-      ApplyGain(sample.get(), gain_.load());
-      streamSink_->ProcessSample(sample.get());
+      if (!sample) {
+        WaitForSingleObject(stop_, 2);
+        continue;
+      }
+      if (bitsPerSample_ == 16) ApplyGain(sample.get(), gain_.load());
+      // The audio sink accepts one sample at a time; when its queue is full it returns
+      // MF_E_NOTACCEPTING. Retrying with a short wait keeps us paced by the device instead of
+      // decoding the whole track into memory (and burning a core) at start-up.
+      for (;;) {
+        hr = streamSink_->ProcessSample(sample.get());
+        if (hr != MF_E_NOTACCEPTING) break;
+        if (WaitForSingleObject(stop_, 5) == WAIT_OBJECT_0) return;
+      }
+      if (FAILED(hr)) break;
     }
   }
 
@@ -245,6 +261,7 @@ class AudioFeeder {
   ComPtr<IMFMediaSink> sink_;
   ComPtr<IMFStreamSink> streamSink_;
   std::atomic<float> gain_{1.0f};
+  UINT32 bitsPerSample_ = 16;
   ComPtr<IMFSourceReader> reader_;
   IMFPresentationClock* clock_ = nullptr;
   HANDLE stop_ = nullptr;
@@ -371,6 +388,40 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
     }
   }
   if (!hw_) {
+    // If the decoder had already agreed on NV12 and we then lost the video processor, the buffer in
+    // memory is still NV12. Uploading that as if it were BGRA painted garbage, so renegotiate.
+    if (inFmt_ != DXGI_FORMAT_B8G8R8A8_UNORM) {
+      ComPtr<IMFMediaType> sw;
+      MFCreateMediaType(sw.put());
+      sw->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+      sw->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+      if (FAILED(reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+                                              sw.get()))) {
+        if (err) *err = "视频格式不支持（无法回退到软件解码）";
+        Close();
+        return false;
+      }
+      inFmt_ = DXGI_FORMAT_B8G8R8A8_UNORM;
+      ComPtr<IMFMediaType> cur2;
+      if (SUCCEEDED(reader_->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                                                 cur2.put())) &&
+          cur2) {
+        UINT32 w2 = 0, h2 = 0;
+        MFGetAttributeSize(cur2.get(), MF_MT_FRAME_SIZE, &w2, &h2);
+        if (w2 && h2) {
+          inW_ = w2;
+          inH_ = h2;
+        }
+      }
+      outW_ = inW_;
+      outH_ = inH_;
+      videoDevice_.reset();
+      videoContext_.reset();
+      vp_.reset();
+      vpEnum_.reset();
+      target_ = Texture2DRes{};
+      LOGI("software fallback negotiated RGB32 %ux%u", inW_, inH_);
+    }
     // Software path: dynamic RGB32 texture, GPU-side scaling in the shader.
     D3D11_TEXTURE2D_DESC d{};
     d.Width = inW_;

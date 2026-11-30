@@ -30,21 +30,29 @@ std::wstring RelPathOf(const std::wstring& folder, const std::wstring& file) {
   return FileNameOf(file);
 }
 
-bool WriteJpeg(IWICImagingFactory* wic, IWICBitmapSource* src, const std::wstring& outPath,
+bool WriteJpeg(IWICImagingFactory* wic, IWICBitmapSource* srcIn, const std::wstring& outPath,
                UINT maxDim) {
   UINT w = 0, h = 0;
-  src->GetSize(&w, &h);
+  srcIn->GetSize(&w, &h);
   if (!w || !h) return false;
+  // Borrow the caller's source with our own reference (attach alone would steal it and release it
+  // twice: once here, once in the caller's ComPtr -> refcount underflow on the WIC object).
+  ComPtr<IWICBitmapSource> src;
+  src.attach(srcIn);
+  src->AddRef();
   ComPtr<IWICBitmapSource> scaled;
-  scaled.attach(src);
+  scaled.attach(srcIn);
+  scaled->AddRef();
   if (w > maxDim || h > maxDim) {
     float k = std::min((float)maxDim / w, (float)maxDim / h);
     UINT nw = std::max(1u, (UINT)(w * k)), nh = std::max(1u, (UINT)(h * k));
     ComPtr<IWICBitmapScaler> scaler;
     if (SUCCEEDED(wic->CreateBitmapScaler(scaler.put())) &&
-        SUCCEEDED(scaler->Initialize(src, nw, nh, WICBitmapInterpolationModeFant))) {
+        SUCCEEDED(scaler->Initialize(src.get(), nw, nh, WICBitmapInterpolationModeFant))) {
       scaled.reset();
       scaled.attach(scaler.detach());
+      w = nw;
+      h = nh;
     }
   }
   ComPtr<IWICStream> stream;
@@ -119,7 +127,8 @@ bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& 
     pixels.resize(stride * h);
     // MF RGB32 is bottom-up: flip rows while copying.
     for (UINT y = 0; y < h; ++y) {
-      const BYTE* row = pitch >= 0 ? data + (size_t)(h - 1 - y) * pitch : data + (size_t)y * (-pitch);
+      const BYTE* row = pitch >= 0 ? data + (size_t)(h - 1 - y) * (size_t)pitch
+                                   : data + (size_t)y * (size_t)(-pitch);
       memcpy(pixels.data() + (size_t)y * stride, row, stride);
     }
     b2d->Unlock2D();
@@ -155,17 +164,21 @@ void Library::Start() {
 
 void Library::Stop() {
   if (!running_) return;
+  running_ = false;
   SetEvent(stop_);
   if (worker_.joinable()) worker_.join();
-  running_ = false;
-  CloseHandle(wake_);
-  CloseHandle(stop_);
+  // Null the handles before closing them: PushTask() may still run on another thread and would
+  // otherwise SetEvent() a recycled handle.
+  HANDLE w = wake_, s = stop_;
   wake_ = stop_ = nullptr;
+  if (w) CloseHandle(w);
+  if (s) CloseHandle(s);
 }
 
 void Library::PushTask(std::function<void()> task) {
   {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!running_) return;
     tasks_.push_back(std::move(task));
   }
   if (wake_) SetEvent(wake_);
@@ -414,11 +427,12 @@ void Library::GenerateThumb(const MediaItem& it) {
       }
     }
   }
-  if (ok)
+  if (ok) {
     LOGI("thumb ok: %s", Narrow(it.name).c_str());
-  else
+    if (notify_) notify_("thumb");
+  } else {
     LOGW("thumb failed: %s", Narrow(it.name).c_str());
-  if (notify_) notify_("thumb");
+  }
 }
 
 void Library::PruneThumbCache() {

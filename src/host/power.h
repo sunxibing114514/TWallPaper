@@ -18,6 +18,7 @@ class PowerMonitor {
   void Refresh();
 
   bool fullscreenExclusive() const { return fullscreen_; }
+  bool sessionLocked() const { return sessionLocked_; }
   bool onBattery() const { return onBattery_; }
   bool displayOff() const { return displayOff_; }
   bool shouldPause() const { return displayOff_ || fullscreen_; }
