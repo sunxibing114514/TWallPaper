@@ -43,6 +43,21 @@ void SetCornerPreference(HWND hwnd) {
   DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE_LOCAL, &pref, sizeof(pref));
 }
 
+// Primary-monitor work area, in the same (DPI-scaled) coordinate space GetSystemMetrics uses. Falls
+// back to the whole virtual screen if the query fails.
+RECT WorkArea() {
+  RECT r{};
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  POINT pt{0, 0};
+  HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+  if (mon && GetMonitorInfoW(mon, &mi)) return mi.rcWork;
+  r.left = r.top = 0;
+  r.right = GetSystemMetrics(SM_CXSCREEN);
+  r.bottom = GetSystemMetrics(SM_CYSCREEN);
+  return r;
+}
+
 }  // namespace
 
 App::~App() {
@@ -69,9 +84,21 @@ int App::Run(HINSTANCE inst, int attachPid) {
   wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
   if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
 
-  int w = (int)(1040 * dpi_ / 96.0), h = (int)(760 * dpi_ / 96.0);
-  int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-  int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+  // Size the window to the work area instead of a fixed 1040x760: on a scaled/remote/smaller
+  // screen the fixed size is wider than the virtual screen (GetSystemMetrics(SM_CX*) is
+  // DPI-scaled for a PerMonitorV2 process) and the window is created partly off-screen, which makes
+  // the buttons near the right edge unreachable. GetSystemMetrics and the monitor work area agree
+  // here (both scaled), so mixing them is consistent; we only clamp the physical-pixel desired size
+  // into that space.
+  const RECT wa = WorkArea();
+  const int availW = std::max(640, wa.right - wa.left);
+  const int availH = std::max(480, wa.bottom - wa.top);
+  const int wantW = (int)(1040 * dpi_ / 96.0);
+  const int wantH = (int)(760 * dpi_ / 96.0);
+  const int w = std::min(wantW, availW);
+  const int h = std::min(wantH, availH);
+  const int x = wa.left + std::max(0, (availW - w) / 2);
+  const int y = wa.top + std::max(0, (availH - h) / 2);
   hwnd_ = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_ACCEPTFILES, kClass, L"TWallPaper 设置",
                           WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr, inst, this);
   if (!hwnd_) return 2;
@@ -403,23 +430,25 @@ void App::Paint() {
   if (ui_.button(9500, closeBtn, L"✕", BtnStyle::Text)) RequestClose();
   if (ui_.button(9501, minBtn, L"—", BtnStyle::Text)) ShowWindow(hwnd_, SW_MINIMIZE);
 
-  // Scrollable content area.
+  // Scrollable content area. Clip once to the view rectangle (both axes) so nothing draws over the
+  // top bar or below the client area; the horizontal left edge excludes the nav rail.
   float viewTop = top + 8 * scale_;
   float viewH = size.height - viewTop - 8 * scale_;
-  ui_.pushClip({0, viewTop, size.width, size.height});
-  ui_.pushClip({contentX - 4, viewTop, size.width, size.height});
+  ui_.pushClip({contentX - 4, viewTop, size.width, size.height - 4 * scale_});
   float h = DrawContent(ui_, contentX, viewTop + 6 * scale_ - scroll_, contentW);
   ui_.popClip();
-  ui_.popClip();
 
-  float maxScroll = std::max(0.0f, h - viewH + 24 * scale_);
+  float maxScroll = std::max(0.0f, h - viewH);
   if (scroll_ > maxScroll) scroll_ = maxScroll;
-  if (scroll_ > 0) {
-    // Simple scrollbar thumb.
-    float trackH = viewH;
-    float thumbH = std::max(40 * scale_, trackH * (viewH / (h + 1)));
-    float t = scroll_ / (maxScroll + 1);
-    float ty = viewTop + (trackH - thumbH) * t;
+  if (scroll_ < 0) scroll_ = 0;
+  if (maxScroll > 1.0f && scroll_ > 0) {
+    // Proportional scrollbar thumb: its height follows the visible fraction and it travels the
+    // track. Clamp the thumb so it never spills outside the view on tiny overflows.
+    const float trackH = viewH;
+    float thumbH = trackH * (viewH / std::max(viewH, h));
+    thumbH = std::max(32.0f * scale_, std::min(thumbH, trackH));
+    const float t = maxScroll > 0.0f ? scroll_ / maxScroll : 0.0f;
+    const float ty = viewTop + (trackH - thumbH) * t;
     ui_.fill({size.width - 6 * scale_, ty, size.width - 2 * scale_, ty + thumbH}, 2,
             pal_.outline, 0.6f);
   }
@@ -702,8 +731,13 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_MOUSEWHEEL: {
       int delta = GET_WHEEL_DELTA_WPARAM(wp);
-      scroll_ -= delta * 0.7f;
-      if (scroll_ < 0) scroll_ = 0;
+      // One notch scrolls ~10% of the view (a comfortable page), so long pages move without
+      // needing a dozen wheel events; clamp so a single fling cannot jump past the end.
+      RECT crc{};
+      GetClientRect(h, &crc);
+      const float view = (crc.bottom - crc.top) - (kTopH + 16) * scale_;
+      const float step = std::max(40.0f, view * 0.1f);
+      scroll_ -= (delta > 0 ? step : -step);
       KickAnimation();
       return 0;
     }
@@ -735,13 +769,20 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_NCHITTEST: {
       LRESULT hit = DefWindowProcW(h, msg, wp, lp);
+      // Only intercept a plain client click; leave the resize borders (DefWindowProc already
+      // returns HTLEFT/HTTOP/...) and the system buttons alone so the frame keeps working.
       if (hit == HTCLIENT) {
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(h, &pt);
         RECT rc{};
         GetClientRect(h, &rc);
-        // Keep the window buttons clickable: only the left part of the bar drags.
-        if (pt.y < (int)(kTopH * scale_) && pt.x < rc.right - (int)(110 * scale_))
+        // The top band drags the window, but never over the content column or the window buttons:
+        // the buttons sit in the right ~110px, and the content starts at (rail + pad).
+        const float s = scale_;
+        const float bandBottom = kTopH * s;
+        const float contentLeft = (kRailW + kPad) * s;
+        const float buttonLeft = rc.right - 110.0f * s;
+        if (pt.y < (int)bandBottom && pt.x < (int)buttonLeft && pt.x < (int)contentLeft)
           return HTCAPTION;
       }
       return hit;

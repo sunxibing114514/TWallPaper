@@ -61,10 +61,17 @@ void Tray::ShowMenu(POINT pt, bool wallpaperOn, bool rotationPaused, bool autost
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   item(kCmdExit, L"退出", false);
 
-  SetForegroundWindow(nid_.hWnd);  // required so the menu closes on outside click
-  TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, nid_.hWnd,
-                   nullptr);
-  PostMessageW(nid_.hWnd, WM_NULL, 0, 0);
+  // TrackPopupMenuEx needs the menu to belong to a foreground window, otherwise it closes the
+  // instant the user clicks anywhere else (or does not appear at all on some shells). Fall back to
+  // the stored owner hwnd if the caller did not supply one.
+  HWND owner = nid_.hWnd;
+  if (owner) SetForegroundWindow(owner);
+  // TPM_RETURNCMD would route through WM_COMMAND anyway, but returning the command lets us clear the
+  // active state immediately and avoids a stale-menu redraw on the next taskbar click.
+  DWORD cmd = TrackPopupMenuEx(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y,
+                               owner ? owner : nullptr, nullptr);
+  if (cmd) PostMessageW(owner ? owner : nullptr, WM_COMMAND, MAKEWPARAM(cmd, 0), 0);
+  if (owner) PostMessageW(owner, WM_NULL, 0, 0);
   DestroyMenu(menu);
 }
 

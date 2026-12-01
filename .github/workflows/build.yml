@@ -79,7 +79,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: TWallPaper-${{ matrix.config }}-x64
+          name: TWallPaper-win-x64
           path: |
             build/bin/*.exe
             build/bin/*.pdb
@@ -137,7 +137,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: TWallPaper-Release-x64
+          name: TWallPaper-win-x64
           path: dist
 
       - name: Package

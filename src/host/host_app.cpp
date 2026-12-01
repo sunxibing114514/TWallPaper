@@ -853,7 +853,13 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       break;
     case Tray::kCallbackMsg: {
       const UINT ev = LOWORD(lp);
-      if (ev == NIN_SELECT || ev == WM_LBUTTONUP || ev == NIN_KEYSELECT) {
+      // NOTIFYICON_VERSION_4 (set in Tray::Add) changes the event codes the shell sends:
+      //   left click / Enter   -> NIN_SELECT  (0x0400)
+      //   right click          -> WM_CONTEXTMENU (0x007B)
+      //   Shift+F10 / Menu key -> NIN_POPUP   (0x0406)
+      // Some shells still send the legacy WM_LBUTTONUP / WM_RBUTTONUP; accept both so the menu and
+      // the settings window open no matter which notification the shell chooses.
+      if (ev == NIN_SELECT || ev == NIN_KEYSELECT || ev == WM_LBUTTONUP) {
         // Some shells deliver NIN_SELECT *and* the legacy WM_LBUTTONUP: debounce so we never spawn
         // two settings processes for one click.
         static ULONGLONG lastClick = 0;
@@ -862,7 +868,7 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           lastClick = now;
           OpenSettings();
         }
-      } else if (ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU) {
+      } else if (ev == WM_CONTEXTMENU || ev == NIN_POPUP || ev == WM_RBUTTONUP) {
         POINT pt;
         GetCursorPos(&pt);
         tray_.ShowMenu(pt, cfg_.GetSnapshot().wallpaperEnabled, rotationPaused_,
