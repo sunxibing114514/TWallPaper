@@ -62,6 +62,7 @@ void Engine::RequestNextLocked(const char* why) {
   } else if (failStreak_ == 8) {
     lastError_ = "没有可播放的媒体（已连续失败 8 次，轮播暂停）";
     LOGW("%s", lastError_.c_str());
+    if (deps_.onFatal) deps_.onFatal(lastError_);
   }
 }
 

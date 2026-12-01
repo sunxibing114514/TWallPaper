@@ -6,6 +6,7 @@
 #include <wtsapi32.h>
 
 #include <algorithm>
+#include <initializer_list>
 
 #include "common/ipc.h"
 #include "common/log.h"
@@ -27,6 +28,22 @@ constexpr wchar_t kRunValue[] = L"TWallPaper";
 struct EventPack {
   std::function<void()> fn;
 };
+
+// True when any patched path starts with one of `keys`. Lets the host tell a scalar edit (volume,
+// fps cap...) from a structural one (adding a folder, toggling an item): only the latter needs the
+// library rebuilt and a full snapshot re-sent, which for a 5000-item library is megabytes.
+bool PatchTouches(const Json& patches, std::initializer_list<const char*> keys) {
+  const auto* arr = patches.arrayPtr();
+  if (!arr) return false;
+  for (const auto& p : *arr) {
+    const auto* path = p["path"].arrayPtr();
+    if (!path || path->empty()) continue;
+    const std::string head = (*path)[0].AsString();
+    for (const char* k : keys)
+      if (head == k) return true;
+  }
+  return false;
+}
 
 void PostPack(HWND hwnd, std::function<void()> fn) {
   auto* p = new EventPack{std::move(fn)};
@@ -129,6 +146,17 @@ bool HostApp::Init() {
                                                   [this] {
                                                     if (hwnd_)
                                                       PostPack(hwnd_, [this] { ShowNext(false); });
+                                                  },
+                                                  [this](const std::string& why) {
+                                                    if (!hwnd_) return;
+                                                    PostPack(hwnd_, [this, why] {
+                                                      LOGW("no playable media, unmounting: %s",
+                                                           why.c_str());
+                                                      mounter_.Unmount();
+                                                      RestoreUserWallpaper();
+                                                      BroadcastEvent("error", Json(why));
+                                                      UpdateTrayState();
+                                                    });
                                                   }});
 
   engine_->Start();
@@ -398,6 +426,9 @@ void HostApp::ApplyEnabled(bool on) {
   appliedEnabled_ = on;
   engine_->SetEnabled(on);
   if (on) {
+    // Nothing selected yet (first run with the wallpaper switched off): pick an item, otherwise
+    // turning the switch on would do visibly nothing.
+    if (currentId_.empty() && !playlist_.items().empty()) ShowNext(false);
     if (!currentId_.empty() && !mounter_.mounted()) MountDesktop();
     // Only reload the media on a real off->on transition. Reloading on every config patch made
     // dragging a slider restart the video a dozen times per second.
@@ -405,8 +436,12 @@ void HostApp::ApplyEnabled(bool on) {
       MediaItem it;
       if (library_ && library_->Find(currentId_, &it)) engine_->ShowItem(it, true);
     }
-  } else if (mounter_.mounted()) {
-    mounter_.Unmount();
+  } else {
+    // Turning the wallpaper off must also undo a static degradation: that path replaced the user's
+    // system wallpaper with our thumbnail, and leaving it there looks like the app broke the desktop.
+    const bool wasStatic = mounter_.level() == MountLevel::Static;
+    if (mounter_.mounted() || wasStatic) mounter_.Unmount();
+    if (wasStatic) RestoreUserWallpaper();
   }
   BroadcastEvent("wallpaper_state", Json(on));
   BroadcastSnapshot();
@@ -789,9 +824,18 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
     }
     if (!WatchConfigEqual(before, snap)) ReloadWatchers();
     if (engine_) engine_->OnConfigChanged();
-    RebuildPlaylist();
+    const Json& patched = msg["payload"]["patches"];
+    const bool structural = PatchTouches(patched, {"folders", "items"});
+    const bool orderChanged = PatchTouches(patched, {"rotation"});
+    if (structural || orderChanged) RebuildPlaylist();
     UpdateTrayState();
-    BroadcastSnapshot();
+    // A slider drag must not stream the whole media list to the panel at 11 Hz; send just the
+    // config for scalar edits and reserve full snapshots for changes that alter the item list.
+    if (structural) {
+      BroadcastSnapshot();
+    } else if (ipc_ && ipc_->sessionCount() > 0) {
+      ipc_->Broadcast(IpcMake("config", snap.ToJson()));
+    }
     ipc_->Send(sid, IpcMake("ack", Json(true)));
     return;
   }

@@ -50,6 +50,9 @@ class Ui {
             bool wrap = false);
   void textAt(float x, float y, const std::wstring& s, float size, D2D1_COLOR_F color);
   float textW(const std::wstring& s, float size);
+  // Height the text needs when wrapped to `width` logical units. Lets pages size their boxes from
+  // the real text instead of a guess, so nothing gets cut off.
+  float textHeight(const std::wstring& s, float size, float width, bool wrap = true);
   void circle(float cx, float cy, float radius, D2D1_COLOR_F color);
   void drawBitmap(ID2D1Bitmap* bmp, Rect r, float opacity = 1.0f);
 
@@ -78,11 +81,17 @@ class Ui {
   float state(int id, Rect r);
   void ripple(int id, Rect r);
   IDWriteTextFormat* format(float size, int align, bool wrap);
+  // Logical -> device pixels. All layout is written in 96-DPI units; the render target runs at
+  // 96 DPI too, so this is the only place the display scale is applied.
+  D2D1_RECT_F Dev(Rect r) const;
+  D2D1_COLOR_F Alpha(D2D1_COLOR_F c, float a) const;
+  ID2D1SolidColorBrush* Br(D2D1_COLOR_F c);
 
   ID2D1HwndRenderTarget* rt_ = nullptr;
   ID2D1Factory* d2d_ = nullptr;
   IDWriteFactory* dw_ = nullptr;
   IDWriteTextFormat* baseFmt_ = nullptr;
+  ComPtr<ID2D1SolidColorBrush> brush_;  // reused for every fill/stroke/text draw
   Palette pal_{};
   Input in_{};
   float scale_ = 1.0f;

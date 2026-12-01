@@ -5,9 +5,9 @@
 
 namespace tw {
 namespace {
-D2D1_ROUNDED_RECT RR(Rect r, float radius) {
-  float m = std::min(radius, std::min(r.w(), r.h()) * 0.5f);
-  return D2D1::RoundedRect(D2D1::RectF(r.l, r.t, r.r, r.b), m, m);
+D2D1_ROUNDED_RECT RR(D2D1_RECT_F r, float radius) {
+  float m = std::min(radius, std::min(r.right - r.left, r.bottom - r.top) * 0.5f);
+  return D2D1::RoundedRect(r, m, m);
 }
 }  // namespace
 
@@ -24,13 +24,30 @@ bool Ui::init(ID2D1Factory* d2d, IDWriteFactory* dw, const std::wstring& fontFam
 }
 
 void Ui::begin(ID2D1HwndRenderTarget* rt, const Palette& pal, Input in, float dt, float scale) {
+  // Brushes belong to the target they were created on; a recreated target (driver reset, DPI move)
+  // would otherwise be handed a brush from the old one and every draw would fail.
+  if (rt != rt_) brush_.reset();
   rt_ = rt;
   pal_ = pal;
   in_ = in;
   dt_ = dt > 0 ? std::min(dt, 0.05f) : 0.016f;
-  scale_ = scale;
+  scale_ = scale > 0 ? scale : 1.0f;
   focusOrder_.clear();
   clips_.clear();
+}
+
+D2D1_RECT_F Ui::Dev(Rect r) const {
+  return D2D1::RectF(r.l * scale_, r.t * scale_, r.r * scale_, r.b * scale_);
+}
+
+ID2D1SolidColorBrush* Ui::Br(D2D1_COLOR_F c) {
+  if (!rt_) return nullptr;
+  if (!brush_) {
+    if (FAILED(rt_->CreateSolidColorBrush(c, brush_.put()))) return nullptr;
+    return brush_.get();
+  }
+  brush_->SetColor(c);
+  return brush_.get();
 }
 
 void Ui::resetFormatCache() {
@@ -55,7 +72,8 @@ IDWriteTextFormat* Ui::format(float size, int align, bool wrap) {
   f->SetTextAlignment(align == 0 ? DWRITE_TEXT_ALIGNMENT_LEADING
                                  : (align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER
                                                : DWRITE_TEXT_ALIGNMENT_TRAILING));
-  f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+  f->SetParagraphAlignment(wrap ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                               : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   f->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
   fmtCache_[key] = f;
   return f;
@@ -63,32 +81,41 @@ IDWriteTextFormat* Ui::format(float size, int align, bool wrap) {
 
 void Ui::fill(Rect r, float radius, D2D1_COLOR_F color, float alpha) {
   if (!rt_ || r.w() <= 0 || r.h() <= 0) return;
-  ComPtr<ID2D1SolidColorBrush> brush;
-  if (FAILED(rt_->CreateSolidColorBrush(WithAlpha(color, color.a * alpha), brush.put()))) return;
+  ID2D1SolidColorBrush* b = Br(WithAlpha(color, color.a * alpha));
+  if (!b) return;
   if (radius <= 0.1f)
-    rt_->FillRectangle(D2D1::RectF(r.l, r.t, r.r, r.b), brush.get());
+    rt_->FillRectangle(Dev(r), b);
   else
-    rt_->FillRoundedRectangle(RR(r, radius * scale_), brush.get());
+    rt_->FillRoundedRectangle(RR(Dev(r), radius * scale_), b);
 }
 
 void Ui::stroke(Rect r, float radius, D2D1_COLOR_F color, float width) {
   if (!rt_) return;
-  ComPtr<ID2D1SolidColorBrush> brush;
-  if (FAILED(rt_->CreateSolidColorBrush(color, brush.put()))) return;
+  ID2D1SolidColorBrush* b = Br(color);
+  if (!b) return;
   if (radius <= 0.1f)
-    rt_->DrawRectangle(D2D1::RectF(r.l, r.t, r.r, r.b), brush.get(), width * scale_);
+    rt_->DrawRectangle(Dev(r), b, width * scale_);
   else
-    rt_->DrawRoundedRectangle(RR(r, radius * scale_), brush.get(), width * scale_);
+    rt_->DrawRoundedRectangle(RR(Dev(r), radius * scale_), b, width * scale_);
 }
 
 void Ui::text(Rect r, const std::wstring& s, float size, D2D1_COLOR_F color, int align, bool wrap) {
   if (!rt_ || s.empty()) return;
   IDWriteTextFormat* fmt = format(size, align, wrap);
   if (!fmt) return;
-  ComPtr<ID2D1SolidColorBrush> brush;
-  if (FAILED(rt_->CreateSolidColorBrush(color, brush.put()))) return;
-  rt_->DrawText(s.c_str(), (UINT32)s.size(), fmt,
-                D2D1::RectF(r.l, r.t, r.r, r.b), brush.get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+  ID2D1SolidColorBrush* b = Br(color);
+  if (!b) return;
+  // D2D clips the glyph run to the rect it is given, and a line box is taller than its font size
+  // (~1.3x), so a label drawn in a rect exactly `size` tall loses the top of Chinese glyphs and the
+  // descenders of Latin text. Give single-line text a little vertical slack; wrapped paragraphs keep
+  // their rect and start at the top instead of being centred into a half-visible line.
+  D2D1_RECT_F rc = Dev(r);
+  if (!wrap) {
+    const float pad = size * 0.28f * scale_;
+    rc.top -= pad;
+    rc.bottom += pad;
+  }
+  rt_->DrawText(s.c_str(), (UINT32)s.size(), fmt, rc, b, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 void Ui::textAt(float x, float y, const std::wstring& s, float size, D2D1_COLOR_F color) {
@@ -106,11 +133,23 @@ float Ui::textW(const std::wstring& s, float size) {
   return m.widthIncludingTrailingWhitespace;
 }
 
+float Ui::textHeight(const std::wstring& s, float size, float width, bool wrap) {
+  if (!dw_ || s.empty()) return size * 1.4f;
+  ComPtr<IDWriteTextLayout> layout;
+  if (FAILED(dw_->CreateTextLayout(s.c_str(), (UINT32)s.size(), format(size, 0, wrap),
+                                   std::max(1.0f, width * scale_), 4000, layout.put())))
+    return size * 1.4f;
+  DWRITE_TEXT_METRICS m{};
+  if (FAILED(layout->GetMetrics(&m)) || m.height <= 0) return size * 1.4f;
+  return m.height / scale_ + 2.0f;
+}
+
 void Ui::circle(float cx, float cy, float radius, D2D1_COLOR_F color) {
   if (!rt_) return;
-  ComPtr<ID2D1SolidColorBrush> brush;
-  if (FAILED(rt_->CreateSolidColorBrush(color, brush.put()))) return;
-  rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius), brush.get());
+  ID2D1SolidColorBrush* b = Br(color);
+  if (!b) return;
+  const float rr = radius * scale_;
+  rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx * scale_, cy * scale_), rr, rr), b);
 }
 
 void Ui::drawBitmap(ID2D1Bitmap* bmp, Rect r, float opacity) {
@@ -123,15 +162,14 @@ void Ui::drawBitmap(ID2D1Bitmap* bmp, Rect r, float opacity) {
   Rect dst{(r.l + r.r - dw) * 0.5f, (r.t + r.b - dh) * 0.5f, (r.l + r.r + dw) * 0.5f,
            (r.t + r.b + dh) * 0.5f};
   pushClip(r);
-  rt_->DrawBitmap(bmp, D2D1::RectF(dst.l, dst.t, dst.r, dst.b), opacity,
-                  D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+  rt_->DrawBitmap(bmp, Dev(dst), opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                   D2D1::RectF(0, 0, w, h));
   popClip();
 }
 
 void Ui::pushClip(Rect r) {
   if (!rt_) return;
-  D2D1_RECT_F rc = D2D1::RectF(r.l, r.t, r.r, r.b);
+  D2D1_RECT_F rc = Dev(r);
   rt_->PushAxisAlignedClip(rc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   clips_.push_back(rc);
 }
@@ -247,14 +285,12 @@ bool Ui::toggle(int id, Rect r, bool& value) {
          value ? pal_.onPrimary : pal_.surfaceContainerHigh);
   if (value) {
     // Small checkmark keeps the state readable for colour-blind users.
-    ComPtr<ID2D1SolidColorBrush> b;
-    if (SUCCEEDED(rt_->CreateSolidColorBrush(pal_.primary, b.put()))) {
-      rt_->DrawLine(D2D1::Point2F(cx - 4 * scale_, (track.t + track.b) * 0.5f),
-                    D2D1::Point2F(cx - 1 * scale_, (track.t + track.b) * 0.5f + 3 * scale_),
-                    b.get(), 1.6f * scale_);
-      rt_->DrawLine(D2D1::Point2F(cx - 1 * scale_, (track.t + track.b) * 0.5f + 3 * scale_),
-                    D2D1::Point2F(cx + 4 * scale_, (track.t + track.b) * 0.5f - 3 * scale_),
-                    b.get(), 1.6f * scale_);
+    if (ID2D1SolidColorBrush* b = Br(pal_.primary)) {
+      const float cy = (track.t + track.b) * 0.5f;
+      rt_->DrawLine(D2D1::Point2F((cx - 4) * scale_, cy * scale_),
+                    D2D1::Point2F((cx - 1) * scale_, (cy + 3) * scale_), b, 1.6f * scale_);
+      rt_->DrawLine(D2D1::Point2F((cx - 1) * scale_, (cy + 3) * scale_),
+                    D2D1::Point2F((cx + 4) * scale_, (cy - 3) * scale_), b, 1.6f * scale_);
     }
   }
   if (focusId == id) stroke(track.inset(-3), h * 0.5f + 3, pal_.primary, 2);
@@ -376,8 +412,8 @@ void Ui::snackbar(const std::wstring& msg, int ms) {
 
 void Ui::tooltip(const std::wstring& msg) {
   if (msg.empty()) return;
-  float w = textW(msg, 12) + 20 * scale_;
-  Rect r{in_.x + 14, in_.y + 18, in_.x + 14 + w, in_.y + 18 + 28 * scale_};
+  const float w = textW(msg, 12) / scale_ + 20.0f;
+  Rect r{in_.x + 14, in_.y + 18, in_.x + 14 + w, in_.y + 18 + 28};
   fill(r, 6, pal_.surfaceContainerHigh);
   stroke(r, 6, pal_.outlineVariant);
   text(r, msg, 12, pal_.onSurfaceVariant, 1);
@@ -404,9 +440,11 @@ void Ui::end() {
     return;
   }
   if (!rt_) return;
-  float w = std::min(textW(snack_, 13) + 48 * scale_, 520 * scale_);
-  Rect box{(rt_->GetSize().width - w) * 0.5f, rt_->GetSize().height - 72 * scale_,
-           (rt_->GetSize().width + w) * 0.5f, rt_->GetSize().height - 24 * scale_};
+  // textW() returns device pixels; the box is laid out in logical units.
+  const float sw = rt_->GetSize().width / scale_;
+  const float sh = rt_->GetSize().height / scale_;
+  const float w = std::min(textW(snack_, 13) / scale_ + 48.0f, 520.0f);
+  Rect box{(sw - w) * 0.5f, sh - 72, (sw + w) * 0.5f, sh - 24};
   fill(box, 8, pal_.surfaceContainerHigh);
   stroke(box, 8, pal_.outlineVariant);
   text(box, snack_, 13, pal_.onSurface, 1);

@@ -6,8 +6,13 @@
 #include <dwrite.h>
 #include <wincodec.h>
 
+#include <atomic>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "common/json.h"
@@ -35,6 +40,7 @@ class App {
   float DrawContent(Ui& ui, float x, float y, float w);
   void RebuildPalette();
   void OnSnapshot(const Json& msg);
+  void OnConfigOnly(const Json& cfgJson);  // light update for scalar edits (no item list)
   void OnEvent(const Json& msg);
   void SendPatch(const Json& patches);
   void FlushPatches();
@@ -44,6 +50,9 @@ class App {
   void Command(const char* name, Json args);
   void Toast(const std::wstring& text);
   ID2D1Bitmap* Thumb(const std::wstring& path);
+  void StartThumbWorker();
+  void StopThumbWorker();
+  void OnThumbsDecoded();  // uploads freshly decoded pixels to the D2D target
   std::wstring PickFolder();
   std::vector<std::wstring> PickFiles();
   void OnDrop(HDROP drop);
@@ -75,6 +84,16 @@ class App {
   RECT dragRect_{};
   std::map<std::wstring, ID2D1Bitmap*> thumbs_;
   std::vector<std::wstring> thumbOrder_;  // FIFO eviction order (bounded cache)
+  // Decoding runs on a worker thread: WIC decode of a 4K photo takes tens of milliseconds and was
+  // previously done inside Paint(), which froze the window on every scroll and every first click.
+  std::thread thumbThread_;
+  std::mutex thumbMu_;
+  std::deque<std::wstring> thumbQueue_;
+  std::unordered_set<std::wstring> thumbQueued_;
+  std::map<std::wstring, std::vector<BYTE>> thumbPixels_;  // path -> BGRA, guarded by thumbMu_
+  std::map<std::wstring, D2D1_SIZE_U> thumbPixelSize_;
+  std::vector<std::wstring> thumbFailed_;
+  std::atomic<bool> thumbStop_{false};
   Json pendingPatches_;
   UINT_PTR patchTimer_ = 0;
   ULONGLONG lastPatchSent_ = 0;

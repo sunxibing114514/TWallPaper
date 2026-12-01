@@ -28,6 +28,9 @@ class Engine {
     MonitorSet* monitors = nullptr;
     Library* library = nullptr;
     std::function<void()> onNeedsNext;
+    // Called once when the whole playlist proved unplayable; the host unmounts so the desktop
+    // falls back to the user's own wallpaper instead of staying black.
+    std::function<void(const std::string&)> onFatal;
   };
 
   struct Status {

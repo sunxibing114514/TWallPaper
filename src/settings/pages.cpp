@@ -40,8 +40,10 @@ struct Pager {
     ui.text({x, y, x + w, y + 40}, t, 26, pal.onSurface);
     y += 42;
     if (!sub.empty()) {
-      ui.text({x, y, x + w, y + 24}, sub, 13, pal.onSurfaceVariant, 0, true);
-      y += 26;
+      // Measure instead of guessing: a two-line subtitle used to be clipped to a 24px box.
+      const float sh = ui.textHeight(sub, 13, w, true);
+      ui.text({x, y, x + w, y + sh}, sub, 13, pal.onSurfaceVariant, 0, true);
+      y += sh + 2;
     }
     gap(10);
   }
@@ -53,8 +55,9 @@ struct Pager {
   }
 
   void note(const std::wstring& t, bool warn = false) {
-    ui.text({x, y, x + w, y + 36}, t, 12, warn ? pal.error : pal.onSurfaceVariant, 0, true);
-    y += 38;
+    const float h = ui.textHeight(t, 12, w, true);
+    ui.text({x, y, x + w, y + h}, t, 12, warn ? pal.error : pal.onSurfaceVariant, 0, true);
+    y += h + 2;
   }
 
   Rect row(float h = 58) {
@@ -65,10 +68,16 @@ struct Pager {
 
   bool switchRow(const std::wstring& label, const std::wstring& sub, bool& value,
                  const std::vector<std::string>& path) {
-    Rect r = row(58);
-    ui.text({r.l, r.t, r.r - 90, r.b}, label, 14, pal.onSurface);
+    // The explanation column is ~90px narrower (the toggle sits there) and used to be drawn in a
+    // single non-wrapping line, so any real sentence was cut off mid-character.
+    const float colW = std::max(60.0f, w - 90.0f);
+    const float sh = sub.empty() ? 0.0f : ui.textHeight(sub, 12, colW, true);
+    const float h = std::max(58.0f, 26.0f + sh + 14.0f);
+    Rect r{x, y, x + w, y + h};
+    y += h + 6;
+    ui.text({r.l, r.t + 6, r.l + colW, r.t + 26}, label, 14, pal.onSurface);
     if (!sub.empty())
-      ui.text({r.l, r.t + 22, r.r - 90, r.b}, sub, 12, pal.onSurfaceVariant);
+      ui.text({r.l, r.t + 26, r.l + colW, r.t + 26 + sh}, sub, 12, pal.onSurfaceVariant, 0, true);
     bool v = value;
     if (ui.toggle(id(), r, v)) {
       value = v;
@@ -232,8 +241,23 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
   int cols = std::max(1, (int)((w + gap) / (cell + gap)));
   float cx = x, cy = p.y;
   int col = 0;
+  const bool cull = st.HasView();
   for (const auto& it : items) {
     Rect r{cx, cy, cx + cell, cy + cell + 46};
+    // Skip the work for cards that are scrolled out of sight (a folder can hold thousands of items,
+    // and Paint() used to build every single card on every mouse move).
+    const bool visible = !cull || (r.b > st.viewTop - 120 && r.t < st.viewBottom + 120);
+    if (!visible) {
+      ++col;
+      if (col >= cols) {
+        col = 0;
+        cx = x;
+        cy += cell + 46 + gap;
+      } else {
+        cx += cell + gap;
+      }
+      continue;
+    }
     ui.card(r, false);
     std::wstring name = Utf8ToWide(it["name"].AsString());
     std::wstring thumbPath = Utf8ToWide(it["thumb"].AsString());

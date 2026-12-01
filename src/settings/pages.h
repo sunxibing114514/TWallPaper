@@ -39,6 +39,11 @@ struct SettingsState {
   std::function<std::wstring()> pickFolder;
   // Opens the native multi-file picker.
   std::function<std::vector<std::wstring>()> pickFiles;
+  // Visible band of the scroll view, in logical units (set by App::Paint before DrawPage). Pages use
+  // it to skip widgets that are scrolled out of sight: a 5000-item folder must not draw 5000 cards
+  // every frame just because the user is hovering a button.
+  float viewTop = 0, viewBottom = 0, contentH = 0;
+  bool HasView() const { return viewBottom > viewTop; }
 };
 
 struct Actions {

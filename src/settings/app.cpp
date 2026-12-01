@@ -24,6 +24,7 @@ namespace {
 
 constexpr wchar_t kClass[] = L"TWallPaperSettings";
 constexpr UINT WM_APP_IPC = WM_APP + 60;
+constexpr UINT WM_APP_THUMB = WM_APP + 61;  // worker -> UI: decoded thumbnail pixels are ready
 constexpr UINT_PTR kAnimTimer = 1;
 constexpr UINT_PTR kPatchTimer = 2;
 constexpr UINT_PTR kReconnectTimer = 3;
@@ -58,12 +59,55 @@ RECT WorkArea() {
   return r;
 }
 
+// Decodes one image to a max-kThumbMaxDim BGRA buffer. Runs on the thumbnail worker thread, so it
+// uses the caller's WIC factory and never touches the D2D target.
+bool DecodeThumbPixels(IWICImagingFactory* wic, const std::wstring& path, std::vector<BYTE>& out,
+                       UINT& outW, UINT& outH) {
+  if (!wic) return false;
+  ComPtr<IWICBitmapDecoder> dec;
+  if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                            WICDecodeMetadataCacheOnDemand, dec.put())))
+    return false;
+  ComPtr<IWICBitmapFrameDecode> frame;
+  if (FAILED(dec->GetFrame(0, frame.put()))) return false;
+  UINT iw = 0, ih = 0;
+  if (FAILED(frame->GetSize(&iw, &ih)) || !PixelsWithinLimit(iw, ih)) return false;
+  ComPtr<IWICFormatConverter> conv;
+  if (FAILED(wic->CreateFormatConverter(conv.put())) ||
+      FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                              nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+    return false;
+  ComPtr<IWICBitmapSource> src;
+  src.attach(conv.detach());
+  UINT sw = iw, sh = ih;
+  if (sw > kThumbMaxDim || sh > kThumbMaxDim) {
+    // Keep the aspect ratio: min(dim, w) / min(dim, h) would squash non-square photos.
+    const float k = (float)kThumbMaxDim / (float)(sw > sh ? sw : sh);
+    const UINT tw = sw > 1 ? (UINT)(sw * k + 0.5f) : 1;
+    const UINT th = sh > 1 ? (UINT)(sh * k + 0.5f) : 1;
+    ComPtr<IWICBitmapScaler> scaler;
+    if (SUCCEEDED(wic->CreateBitmapScaler(scaler.put())) &&
+        SUCCEEDED(scaler->Initialize(src.get(), tw ? tw : 1, th ? th : 1,
+                                     WICBitmapInterpolationModeFant))) {
+      src.reset();
+      src.attach(scaler.detach());
+      sw = tw ? tw : 1;
+      sh = th ? th : 1;
+    }
+  }
+  const UINT stride = sw * 4;
+  out.resize((size_t)stride * sh);
+  if (FAILED(src->CopyPixels(nullptr, stride, (UINT)out.size(), out.data()))) return false;
+  outW = sw;
+  outH = sh;
+  return true;
+}
+
 }  // namespace
 
 App::~App() {
-  for (auto& kv : thumbs_)
-    if (kv.second) kv.second->Release();
-  thumbs_.clear();
+  StopThumbWorker();
+  ReleaseThumbs();
   if (ui_.dwrite()) {
     // text formats are owned by the cache inside Ui; released with the process
   }
@@ -102,6 +146,19 @@ int App::Run(HINSTANCE inst, int attachPid) {
   hwnd_ = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_ACCEPTFILES, kClass, L"TWallPaper 设置",
                           WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr, inst, this);
   if (!hwnd_) return 2;
+  // GetDpiForSystem() is the DPI the session booted with, not the one of the monitor we landed on;
+  // re-measure from the window and resize to the intended logical size if they differ.
+  {
+    const UINT wdpi = GetDpiForWindow(hwnd_);
+    if (wdpi && wdpi != dpi_) {
+      dpi_ = wdpi;
+      const int w2 = std::min((int)(1040 * dpi_ / 96.0), availW);
+      const int h2 = std::min((int)(760 * dpi_ / 96.0), availH);
+      SetWindowPos(hwnd_, nullptr, wa.left + std::max(0, (availW - w2) / 2),
+                   wa.top + std::max(0, (availH - h2) / 2), w2, h2,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
   // Frameless look: drop the caption but keep the resize border.
   LONG_PTR style = GetWindowLongPtrW(hwnd_, GWL_STYLE);
   SetWindowLongPtrW(hwnd_, GWL_STYLE, (style & ~WS_CAPTION));
@@ -303,6 +360,11 @@ void App::ReleaseThumbs() {
     if (kv.second) kv.second->Release();
   thumbs_.clear();
   thumbOrder_.clear();
+  // Everything queued/decoded belongs to the old target too; let the next paint re-request it.
+  std::lock_guard<std::mutex> lk(thumbMu_);
+  thumbQueued_.clear();
+  thumbPixels_.clear();
+  thumbPixelSize_.clear();
 }
 
 void App::Command(const char* name, Json args) { ipc_.Command(name, args); }
@@ -311,15 +373,29 @@ void App::OnSnapshot(const Json& msg) {
   const Json& payload = msg["payload"];
   state_.snapshot = payload;
   if (payload.Has("config")) {
+    const std::string seed = state_.cfg.appearance.seedColor;
+    const std::string theme = state_.cfg.appearance.themeMode;
     state_.cfg = Config::FromJson(payload["config"]);
     state_.cfg.Normalize();
     // 还有没发出去的补丁时，快照里的旧值不能盖掉用户刚拖动的结果（否则滑块会“弹回”）。
     if (pendingPatches_.IsArray() && pendingPatches_.Size() > 0)
       ApplyLocalPatch(pendingPatches_);
-    RebuildPalette();
+    // Regenerating the MD3 palette is expensive; only do it when its inputs actually changed.
+    if (seed != state_.cfg.appearance.seedColor || theme != state_.cfg.appearance.themeMode)
+      RebuildPalette();
   }
   if (state_.selectedFolder.empty() && !state_.cfg.folders.empty())
     state_.selectedFolder = state_.cfg.folders[0].id;
+}
+
+void App::OnConfigOnly(const Json& cfgJson) {
+  const std::string seed = state_.cfg.appearance.seedColor;
+  const std::string theme = state_.cfg.appearance.themeMode;
+  state_.cfg = Config::FromJson(cfgJson);
+  state_.cfg.Normalize();
+  if (pendingPatches_.IsArray() && pendingPatches_.Size() > 0) ApplyLocalPatch(pendingPatches_);
+  if (seed != state_.cfg.appearance.seedColor || theme != state_.cfg.appearance.themeMode)
+    RebuildPalette();
 }
 
 void App::OnEvent(const Json& msg) {
@@ -413,35 +489,44 @@ void App::Paint() {
   last = now;
 
   rt_->BeginDraw();
-  D2D1_SIZE_F size = rt_->GetSize();
-  ui_.fill({0, 0, size.width, size.height}, 0, pal_.surface);
+  // Everything below is laid out in logical (96-DPI) units; Ui::Dev() applies scale_ once, at draw
+  // time. Mouse coordinates are divided by scale_ in the message handlers, so layout, painting and
+  // hit-testing all live in this one space.
+  const D2D1_SIZE_F px = rt_->GetSize();
+  const D2D1_SIZE_F size{px.width / scale_, px.height / scale_};
 
+  // begin() binds the target (and drops the brush if the target changed), so it must come before
+  // anything that draws — including the background fill.
   ui_.begin(rt_.get(), pal_, input_, dt, scale_);
+  ui_.fill({0, 0, size.width, size.height}, 0, pal_.surface);
   if (!pendingToast_.empty()) ui_.snackbar(pendingToast_);
-  DrawRail(ui_, kRailW * scale_, size.height);
+  DrawRail(ui_, kRailW, size.height);
 
-  float contentX = (kRailW + kPad) * scale_;
-  float contentW = size.width - contentX - kPad * scale_;
-  float top = kTopH * scale_;
+  const float contentX = kRailW + kPad;
+  const float contentW = size.width - contentX - kPad;
+  const float top = kTopH;
 
   // Top bar with page name + window buttons.
-  ui_.text({contentX, 14 * scale_, contentX + contentW * 0.6f, top - 8},
-          PageName(page_), 15, pal_.onSurface);
+  ui_.text({contentX, 12, contentX + contentW * 0.6f, top - 6}, PageName(page_), 15,
+          pal_.onSurface);
   if (!state_.connected)
-    ui_.text({contentX, top - 24 * scale_, contentX + contentW, top - 4},
+    ui_.text({contentX, top - 22, contentX + contentW, top - 2},
             L"未连接 Host：请确认 TWallPaper.Host.exe 正在运行", 11, pal_.error);
 
-  Rect closeBtn{size.width - 46 * scale_, 12 * scale_, size.width - 14 * scale_, 44 * scale_};
-  Rect minBtn{size.width - 88 * scale_, 12 * scale_, size.width - 56 * scale_, 44 * scale_};
+  Rect closeBtn{size.width - 46, 10, size.width - 14, 42};
+  Rect minBtn{size.width - 88, 10, size.width - 56, 42};
   if (ui_.button(9500, closeBtn, L"✕", BtnStyle::Text)) RequestClose();
   if (ui_.button(9501, minBtn, L"—", BtnStyle::Text)) ShowWindow(hwnd_, SW_MINIMIZE);
 
   // Scrollable content area. Clip once to the view rectangle (both axes) so nothing draws over the
   // top bar or below the client area; the horizontal left edge excludes the nav rail.
-  float viewTop = top + 8 * scale_;
-  float viewH = size.height - viewTop - 8 * scale_;
-  ui_.pushClip({contentX - 4, viewTop, size.width, size.height - 4 * scale_});
-  float h = DrawContent(ui_, contentX, viewTop + 6 * scale_ - scroll_, contentW);
+  const float viewTop = top + 8;
+  const float viewH = size.height - viewTop - 8;
+  ui_.pushClip({contentX - 4, viewTop, size.width, size.height - 4});
+  state_.viewTop = viewTop;
+  state_.viewBottom = size.height - 8;
+  const float h = DrawContent(ui_, contentX, viewTop + 6 - scroll_, contentW);
+  state_.contentH = h;
   ui_.popClip();
 
   float maxScroll = std::max(0.0f, h - viewH);
@@ -452,16 +537,18 @@ void App::Paint() {
     // track. Clamp the thumb so it never spills outside the view on tiny overflows.
     const float trackH = viewH;
     float thumbH = trackH * (viewH / std::max(viewH, h));
-    thumbH = std::max(32.0f * scale_, std::min(thumbH, trackH));
+    thumbH = std::max(32.0f, std::min(thumbH, trackH));
     const float t = maxScroll > 0.0f ? scroll_ / maxScroll : 0.0f;
     const float ty = viewTop + (trackH - thumbH) * t;
-    ui_.fill({size.width - 6 * scale_, ty, size.width - 2 * scale_, ty + thumbH}, 2,
-            pal_.outline, 0.6f);
+    ui_.fill({size.width - 6, ty, size.width - 2, ty + thumbH}, 2, pal_.outline, 0.6f);
   }
 
   ui_.end();
   HRESULT hr = rt_->EndDraw();
   if (hr == D2DERR_RECREATE_TARGET) {
+    // Thumbnails belong to the target that created them; keeping them would hand stale surfaces to
+    // the new one on the next paint.
+    ReleaseThumbs();
     rt_.reset();
     // 重建后重画一次；连续失败则停手（不烧 CPU），等下一次尺寸/DPI 变化再试。
     if (++targetRetries_ <= 5) {
@@ -492,65 +579,104 @@ void App::Paint() {
 
 ID2D1Bitmap* App::Thumb(const std::wstring& path) {
   auto it = thumbs_.find(path);
-  if (it != thumbs_.end()) return it->second;
-  if (!wic_ || !rt_) return nullptr;
-  ComPtr<IWICBitmapDecoder> dec;
-  if (FAILED(wic_->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                             WICDecodeMetadataCacheOnDemand, dec.put()))) {
-    thumbs_[path] = nullptr;
-    return nullptr;
-  }
-  ComPtr<IWICBitmapFrameDecode> frame;
-  if (FAILED(dec->GetFrame(0, frame.put()))) {
-    thumbs_[path] = nullptr;
-    return nullptr;
-  }
-  UINT iw = 0, ih = 0;
-  frame->GetSize(&iw, &ih);
-  if (!PixelsWithinLimit(iw, ih)) {  // 超大/损坏图片不解码，避免吃光内存
-    thumbs_[path] = nullptr;
-    return nullptr;
-  }
-  ComPtr<IWICFormatConverter> conv;
-  if (FAILED(wic_->CreateFormatConverter(conv.put())) ||
-      FAILED(conv->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
-                              WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-    thumbs_[path] = nullptr;
-    return nullptr;
-  }
-  // Downscale before handing the pixels to D2D: a 4K photo in a 150px cell otherwise costs ~32 MB
-  // of surface per item and stalls the paint.
-  ComPtr<IWICBitmapSource> src;
-  src.attach(conv.detach());
-  UINT sw = 0, sh = 0;
-  src->GetSize(&sw, &sh);
-  if (sw > kThumbMaxDim || sh > kThumbMaxDim) {
-    ComPtr<IWICBitmapScaler> scaler;
-    if (SUCCEEDED(wic_->CreateBitmapScaler(scaler.put())) &&
-        SUCCEEDED(scaler->Initialize(src.get(), std::min(kThumbMaxDim, sw),
-                                     std::min(kThumbMaxDim, sh),
-                                     WICBitmapInterpolationModeFant))) {
-      src.reset();
-      src.attach(scaler.detach());
+  if (it != thumbs_.end()) return it->second;  // null entry = known bad, don't retry every frame
+  {
+    std::lock_guard<std::mutex> lk(thumbMu_);
+    if (thumbQueued_.insert(path).second) {
+      thumbQueue_.push_back(path);
+      // A fast scroll can queue thousands of candidates; keep only the newest few hundred.
+      while (thumbQueue_.size() > 512) {
+        thumbQueued_.erase(thumbQueue_.front());
+        thumbQueue_.pop_front();
+      }
     }
   }
-  ID2D1Bitmap* bmp = nullptr;
-  if (FAILED(rt_->CreateBitmapFromWicBitmap(src.get(), nullptr, &bmp))) {
-    thumbs_[path] = nullptr;
-    return nullptr;
-  }
-  // Bounded FIFO: scrolling a 5000-item library must not accumulate 5000 bitmaps.
-  while (thumbOrder_.size() >= kMaxThumbs) {
-    auto old = thumbs_.find(thumbOrder_.front());
-    if (old != thumbs_.end()) {
-      if (old->second) old->second->Release();
-      thumbs_.erase(old);
+  StartThumbWorker();
+  return nullptr;  // the page draws its placeholder until OnThumbsDecoded() delivers the bitmap
+}
+
+void App::StartThumbWorker() {
+  if (thumbThread_.joinable()) return;
+  thumbStop_ = false;
+  thumbThread_ = std::thread([this] {
+    // Own apartment + own WIC factory: the UI factory is STA-bound and must not be touched here.
+    const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComPtr<IWICImagingFactory> wic;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.put()));
+    for (;;) {
+      std::wstring path;
+      {
+        std::lock_guard<std::mutex> lk(thumbMu_);
+        if (thumbStop_) break;
+        if (!thumbQueue_.empty()) {
+          path = std::move(thumbQueue_.front());
+          thumbQueue_.pop_front();
+        }
+      }
+      if (path.empty()) {
+        Sleep(25);
+        continue;
+      }
+      std::vector<BYTE> pixels;
+      UINT w = 0, h = 0;
+      if (DecodeThumbPixels(wic.get(), path, pixels, w, h)) {
+        std::lock_guard<std::mutex> lk(thumbMu_);
+        thumbPixels_[path] = std::move(pixels);
+        thumbPixelSize_[path] = D2D1::SizeU(w, h);
+      } else {
+        std::lock_guard<std::mutex> lk(thumbMu_);
+        thumbFailed_.push_back(path);
+      }
+      if (hwnd_) PostMessageW(hwnd_, WM_APP_THUMB, 0, 0);
     }
-    thumbOrder_.erase(thumbOrder_.begin());
+    if (SUCCEEDED(hr)) CoUninitialize();
+  });
+}
+
+void App::StopThumbWorker() {
+  thumbStop_ = true;
+  {
+    std::lock_guard<std::mutex> lk(thumbMu_);
+    thumbQueue_.clear();
+    thumbQueued_.clear();
   }
-  thumbs_[path] = bmp;
-  thumbOrder_.push_back(path);
-  return bmp;
+  if (thumbThread_.joinable()) thumbThread_.join();
+}
+
+void App::OnThumbsDecoded() {
+  std::map<std::wstring, std::vector<BYTE>> pixels;
+  std::map<std::wstring, D2D1_SIZE_U> sizes;
+  std::vector<std::wstring> failed;
+  {
+    std::lock_guard<std::mutex> lk(thumbMu_);
+    pixels.swap(thumbPixels_);
+    sizes.swap(thumbPixelSize_);
+    failed.swap(thumbFailed_);
+    for (const auto& f : failed) thumbQueued_.erase(f);
+    for (const auto& kv : pixels) thumbQueued_.erase(kv.first);
+  }
+  for (const auto& f : failed) thumbs_[f] = nullptr;
+  if (!rt_ || pixels.empty()) return;
+  for (auto& kv : pixels) {
+    auto sz = sizes.find(kv.first);
+    if (sz == sizes.end() || sz->second.width == 0 || sz->second.height == 0) continue;
+    const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
+    ID2D1Bitmap* bmp = nullptr;
+    if (FAILED(rt_->CreateBitmap(sz->second, kv.second.data(), sz->second.width * 4, props, &bmp)))
+      continue;
+    while (thumbOrder_.size() >= kMaxThumbs) {
+      auto old = thumbs_.find(thumbOrder_.front());
+      if (old != thumbs_.end()) {
+        if (old->second) old->second->Release();
+        thumbs_.erase(old);
+      }
+      thumbOrder_.erase(thumbOrder_.begin());
+    }
+    thumbs_[kv.first] = bmp;
+    thumbOrder_.push_back(kv.first);
+  }
+  InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 std::wstring App::PickFolder() {
@@ -658,6 +784,8 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           if (type == "snapshot") {
             OnSnapshot(jmsg);
             KickAnimation();
+          } else if (type == "config") {
+            OnConfigOnly(jmsg["payload"]);
           } else if (type == "welcome") {
             state_.welcome = jmsg["payload"];
           } else if (type == "event") {
@@ -686,6 +814,9 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     }
+    case WM_APP_THUMB:
+      OnThumbsDecoded();
+      return 0;
     case WM_ERASEBKGND:
       return 1;
     case WM_PAINT:
@@ -712,8 +843,8 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_MOUSEMOVE: {
-      input_.x = (float)GET_X_LPARAM(lp);
-      input_.y = (float)GET_Y_LPARAM(lp);
+      input_.x = (float)GET_X_LPARAM(lp) / scale_;
+      input_.y = (float)GET_Y_LPARAM(lp) / scale_;
       lastInput_ = GetTickCount64();
       InvalidateRect(h, nullptr, FALSE);
       return 0;
@@ -722,16 +853,16 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       SetCapture(h);
       input_.down = true;
       input_.pressed = true;
-      input_.x = (float)GET_X_LPARAM(lp);
-      input_.y = (float)GET_Y_LPARAM(lp);
+      input_.x = (float)GET_X_LPARAM(lp) / scale_;
+      input_.y = (float)GET_Y_LPARAM(lp) / scale_;
       KickAnimation();
       return 0;
     case WM_LBUTTONUP:
       ReleaseCapture();
       input_.down = false;
       input_.released = true;
-      input_.x = (float)GET_X_LPARAM(lp);
-      input_.y = (float)GET_Y_LPARAM(lp);
+      input_.x = (float)GET_X_LPARAM(lp) / scale_;
+      input_.y = (float)GET_Y_LPARAM(lp) / scale_;
       FlushPatches();  // commit the final slider value immediately
       KickAnimation();
       return 0;
@@ -741,7 +872,7 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       // needing a dozen wheel events; clamp so a single fling cannot jump past the end.
       RECT crc{};
       GetClientRect(h, &crc);
-      const float view = (crc.bottom - crc.top) - (kTopH + 16) * scale_;
+      const float view = (crc.bottom - crc.top) / scale_ - (kTopH + 16);
       const float step = std::max(40.0f, view * 0.1f);
       scroll_ -= (delta > 0 ? step : -step);
       KickAnimation();
@@ -784,12 +915,12 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(h, &rc);
         // The top band drags the window, but never over the content column or the window buttons:
         // the buttons sit in the right ~110px, and the content starts at (rail + pad).
-        const float s = scale_;
-        const float bandBottom = kTopH * s;
-        const float contentLeft = (kRailW + kPad) * s;
-        const float buttonLeft = rc.right - 110.0f * s;
-        if (pt.y < (int)bandBottom && pt.x < (int)buttonLeft && pt.x < (int)contentLeft)
-          return HTCAPTION;
+        // pt is in physical pixels; the band is described in logical units.
+        const float lx = (float)pt.x / scale_, ly = (float)pt.y / scale_;
+        const float widthLogical = (float)rc.right / scale_;
+        const float contentLeft = kRailW + kPad;
+        const float buttonLeft = widthLogical - 110.0f;
+        if (ly < kTopH && lx < buttonLeft && lx < contentLeft) return HTCAPTION;
       }
       return hit;
     }
