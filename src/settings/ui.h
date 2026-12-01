@@ -84,7 +84,6 @@ class Ui {
   // Logical -> device pixels. All layout is written in 96-DPI units; the render target runs at
   // 96 DPI too, so this is the only place the display scale is applied.
   D2D1_RECT_F Dev(Rect r) const;
-  D2D1_COLOR_F Alpha(D2D1_COLOR_F c, float a) const;
   ID2D1SolidColorBrush* Br(D2D1_COLOR_F c);
 
   ID2D1HwndRenderTarget* rt_ = nullptr;
