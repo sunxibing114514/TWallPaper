@@ -1,8 +1,11 @@
 #pragma once
 #include <d2d1.h>
 
+#include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
+#include <vector>
 
 #include "common/config.h"
 #include "common/json.h"
@@ -44,6 +47,18 @@ struct SettingsState {
   // every frame just because the user is hovering a button.
   float viewTop = 0, viewBottom = 0, contentH = 0;
   bool HasView() const { return viewBottom > viewTop; }
+  // Item indices grouped by folder id, rebuilt once per snapshot. The folder grid used to walk the
+  // entire library and allocate a std::string for every entry on every frame — with a 5000-item
+  // library that alone made hovering (which repaints) feel sluggish. Indices, not pointers: a
+  // snapshot keeps being extended (perf frames), which moves the Json nodes themselves.
+  std::map<std::string, std::vector<size_t>> itemsByFolder;
+  void ReindexItems();
+  const std::vector<size_t>* ItemsFor(const std::string& folderId) const;
+  // Two-step confirmation for "remove folder". A modal MessageBox from inside Paint would run a
+  // nested message loop while the D2D target is mid-BeginDraw, so the confirmation lives in the
+  // page itself: the first click arms the button, the second (within a few seconds) commits.
+  std::string removeConfirmId;
+  uint64_t removeConfirmAt = 0;
 };
 
 struct Actions {

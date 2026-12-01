@@ -52,7 +52,13 @@ Json* ResolveChild(Json& node, const std::string& key) {
     for (size_t i = 0; i < node.Size(); ++i) {
       if (node[i]["id"].AsString() == key) return &node[i];
     }
-    return nullptr;
+    // Element-level patch for an entry that has no overrides yet (a media item nobody has switched
+    // off before, for example). Without this the whole patch failed with "path not found", which is
+    // why the per-item switches in the grid did nothing at all.
+    Json stub = Json::MakeObject();
+    stub.Set("id", key);
+    node.Push(std::move(stub));
+    return &node[node.Size() - 1];
   }
   if (node.IsNull()) node = Json::MakeObject();
   return &node[key];

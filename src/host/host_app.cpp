@@ -136,7 +136,9 @@ bool HostApp::Init() {
     if (hwnd_)
       PostPack(hwnd_, [this, kind] {
         RebuildPlaylist();
-        if (currentId_.empty() && !playlist_.items().empty()) ShowNext(false);
+        // Also advance when the item on screen just left the library (folder removed, file deleted,
+        // switch turned off) — otherwise the wallpaper keeps showing a file nobody can reach.
+        EnsureCurrentPlayable();
         BroadcastSnapshot();
         BroadcastEvent("library", Json(kind));
         UpdateTrayState();
@@ -387,12 +389,29 @@ void HostApp::RebuildPlaylist() {
   playlist_.Rebuild(cfg_.GetSnapshot(), library_->Snapshot());
 }
 
+void HostApp::EnsureCurrentPlayable() {
+  if (!appliedEnabled_ || playlist_.items().empty()) return;
+  bool playing = false;
+  for (const auto& it : playlist_.items()) {
+    if (it.id == currentId_) {
+      playing = true;
+      break;
+    }
+  }
+  if (!playing) ShowNext(false);
+}
+
 void HostApp::ShowNext(bool userInitiated) {
   RebuildPlaylist();
   const auto& items = playlist_.items();
   if (items.empty()) {
     LOGW("no playable items");
     BroadcastEvent("empty_library", Json());
+    // Nothing left to show: give the desktop back instead of freezing the last frame forever.
+    if (mounter_.mounted() || mounter_.level() == MountLevel::Static) {
+      mounter_.Unmount();
+      RestoreUserWallpaper();
+    }
     return;
   }
   int idx = playlist_.Next(currentId_);
@@ -703,6 +722,22 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
     if (library_) library_->RescanAsync();
     ReloadWatchers();
     BroadcastSnapshot();
+  } else if (name == "remove_folder") {
+    // Only the reference is dropped: the files on disk are never touched. Items of that folder go
+    // with it, so the rescan that follows also clears them from the playlist.
+    const std::string fid = args["folderId"].AsString();
+    if (fid.empty()) {
+      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      return;
+    }
+    cfg_.RemoveFolder(fid);
+    SaveConfig();
+    if (library_) library_->RescanAsync();
+    ReloadWatchers();
+    RebuildPlaylist();
+    if (engine_) engine_->OnConfigChanged();
+    UpdateRotationTimer();
+    BroadcastSnapshot();
   } else if (name == "prune_thumbs") {
     if (library_) library_->PruneThumbCache();
     BroadcastEvent("thumb_cache_pruned", Json());
@@ -751,13 +786,28 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
       BroadcastEvent("error", Json("配置解析失败: " + err));
     }
   } else if (name == "reset_defaults") {
-    Config def;
-    def.Normalize();
-    cfg_.Mutate([](Config& c, void* u) { c = *static_cast<Config*>(u); }, &def);
+    // "Restore defaults" means preferences. Replacing the whole config also dropped every folder
+    // and item the user had added — a single click wiped the library (the files survived, the
+    // configuration did not).
+    cfg_.Mutate(
+        [](Config& c, void*) {
+          const std::vector<FolderCfg> folders = c.folders;
+          const std::vector<ItemCfg> items = c.items;
+          const StateCfg state = c.state;
+          c = Config{};
+          c.folders = folders;
+          c.items = items;
+          c.state = state;
+          c.Normalize();
+        },
+        nullptr);
+    const Config snap = cfg_.GetSnapshot();
     SaveConfig();
     if (engine_) engine_->OnConfigChanged();
+    if (snap.wallpaperEnabled != appliedEnabled_) ApplyEnabled(snap.wallpaperEnabled);
     ReloadWatchers();
     UpdateRotationTimer();
+    UpdateTrayState();
     BroadcastSnapshot();
   } else if (name == "quit_host") {
     DestroyWindow(hwnd_);
@@ -852,10 +902,27 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
     }
     if (!WatchConfigEqual(before, snap)) ReloadWatchers();
     if (engine_) engine_->OnConfigChanged();
+    // The interval lives in the same "rotation" object as the order, but only the latter changes
+    // which items are in the playlist. Dragging the interval slider used to rebuild a 5000-item
+    // playlist 11 times a second — and, worse, never restarted the timer, so the new interval only
+    // took effect after a restart.
+    const bool rotationTiming = snap.rotation.intervalSec != before.rotation.intervalSec ||
+                                snap.rotation.enabled != before.rotation.enabled;
+    if (rotationTiming) UpdateRotationTimer();
     const Json& patched = msg["payload"]["patches"];
     const bool structural = PatchTouches(patched, {"folders", "items"});
-    const bool orderChanged = PatchTouches(patched, {"rotation"});
-    if (structural || orderChanged) RebuildPlaylist();
+    const bool playlistChanged = snap.rotation.order != before.rotation.order ||
+                                 snap.rotation.crossFolder != before.rotation.crossFolder ||
+                                 snap.rotation.enabled != before.rotation.enabled;
+    if (structural) {
+      // Fold the new per-item switches into the library before the playlist and the snapshot are
+      // built from it — otherwise the grid showed the old state until the next rescan.
+      if (library_) library_->RefreshConfig();
+    }
+    if (structural || playlistChanged) {
+      RebuildPlaylist();
+      EnsureCurrentPlayable();
+    }
     UpdateTrayState();
     // A slider drag must not stream the whole media list to the panel at 11 Hz; send just the
     // config for scalar edits and reserve full snapshots for changes that alter the item list.

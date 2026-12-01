@@ -185,13 +185,11 @@ bool App::EnsureTarget(const RECT& rc) {
   if (!d2d_) return false;
   const UINT w = (UINT)std::max<LONG>(1, rc.right - rc.left);
   const UINT h = (UINT)std::max<LONG>(1, rc.bottom - rc.top);
-  // Keep the render target at 96 DPI and use the physical client size as the backing store. The
-  // whole UI lays out in pixels (rt->GetSize() == client size == the space mouse messages report),
-  // and the fonts are created as size*scale_ for DWrite. If the target carried the monitor DPI,
-  // DrawText would convert those fonts again (DPI/96) on top of the scale_ we already applied, so
-  // every glyph rendered ~scale_ too large for its box — text overflowed/crammed and hit-testing
-  // (which uses the pixel-space rects) no longer matched what the user saw. At 96 DPI the DIP and
-  // pixel spaces coincide, so layout, drawing and clicks all share one coordinate space.
+  // Keep the render target at 96 DPI: layout is expressed in logical units and Ui::Dev() multiplies
+  // by scale_ once at draw time, with fonts created at size*scale_. If the target also carried the
+  // monitor DPI, DrawText would convert those fonts again (DPI/96) on top of the scale_ already
+  // applied, so every glyph rendered ~scale_ too large for its box — text overflowed/crammed and
+  // hit-testing no longer matched what the user saw. At 96 DPI the DIP and pixel spaces coincide.
   if (FAILED(d2d_->CreateHwndRenderTarget(
           D2D1::RenderTargetProperties(
               D2D1_RENDER_TARGET_TYPE_DEFAULT,
@@ -334,6 +332,14 @@ void PatchJson(Json& root, const Json& patches) {
               found = &(*cur)[j];
               break;
             }
+          if (!found) {
+            // Same rule as the Host: an entry without overrides is created on first edit, so the
+            // local copy shows the change instead of silently dropping it.
+            Json stub = Json::MakeObject();
+            stub.Set("id", key);
+            cur->Push(std::move(stub));
+            found = &(*cur)[cur->Size() - 1];
+          }
           cur = found;
         }
       } else {
@@ -403,6 +409,7 @@ void App::Command(const char* name, Json args) { ipc_.Command(name, args); }
 void App::OnSnapshot(const Json& msg) {
   const Json& payload = msg["payload"];
   state_.snapshot = payload;
+  state_.ReindexItems();
   if (payload.Has("config")) {
     const std::string seed = state_.cfg.appearance.seedColor;
     const std::string theme = state_.cfg.appearance.themeMode;
@@ -414,6 +421,17 @@ void App::OnSnapshot(const Json& msg) {
     // Regenerating the MD3 palette is expensive; only do it when its inputs actually changed.
     if (seed != state_.cfg.appearance.seedColor || theme != state_.cfg.appearance.themeMode)
       RebuildPalette();
+  }
+  // The selected folder can disappear (removed here or from another panel): fall back to the first
+  // one instead of keeping a dangling id that makes the folder page render "未选择文件夹".
+  if (!state_.selectedFolder.empty()) {
+    bool exists = false;
+    for (const auto& f : state_.cfg.folders)
+      if (f.id == state_.selectedFolder) {
+        exists = true;
+        break;
+      }
+    if (!exists) state_.selectedFolder.clear();
   }
   if (state_.selectedFolder.empty() && !state_.cfg.folders.empty())
     state_.selectedFolder = state_.cfg.folders[0].id;
@@ -763,32 +781,39 @@ std::vector<std::wstring> App::PickFiles() {
 
 void App::OnDrop(HDROP drop) {
   UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-  std::vector<std::wstring> files;
+  std::vector<std::wstring> dirs, files;
   for (UINT i = 0; i < n; ++i) {
     wchar_t buf[MAX_PATH * 2];
-    if (DragQueryFileW(drop, i, buf, _countof(buf))) files.emplace_back(buf);
+    if (!DragQueryFileW(drop, i, buf, _countof(buf))) continue;
+    // A dropped folder is a new library root; a dropped file is an import into the selected root.
+    // Treating both as imports made dragging two folders in silently fail.
+    (DirExists(buf) ? dirs : files).emplace_back(buf);
   }
   DragFinish(drop);
-  if (files.empty()) return;
-  if (state_.selectedFolder.empty()) {
-    Toast(L"请先在「媒体库」选择一个目标文件夹");
-    return;
-  }
-  if (files.size() == 1 && DirExists(files[0])) {
+  if (dirs.empty() && files.empty()) return;
+
+  for (const auto& dir : dirs) {
     Json a = Json::MakeObject();
-    a.Set("path", Narrow(files[0]));
+    a.Set("path", Narrow(dir));
     Command("add_folder", a);
-    return;
   }
-  Json a = Json::MakeObject();
-  a.Set("folderId", state_.selectedFolder);
-  a.Set("mode", state_.cfg.importDefaultMode);
-  a.Set("conflict", state_.cfg.importConflictPolicy);
-  Json arr = Json::MakeArray();
-  for (auto& f : files) arr.Push(Json(Narrow(f)));
-  a.Set("files", arr);
-  Command("import", a);
-  Toast(FormatW(L"开始导入 %zu 个文件", files.size()));
+  if (!files.empty()) {
+    if (state_.selectedFolder.empty()) {
+      Toast(L"请先在「媒体库」选择一个目标文件夹");
+      return;
+    }
+    Json a = Json::MakeObject();
+    a.Set("folderId", state_.selectedFolder);
+    a.Set("mode", state_.cfg.importDefaultMode);
+    a.Set("conflict", state_.cfg.importConflictPolicy);
+    Json arr = Json::MakeArray();
+    for (auto& f : files) arr.Push(Json(Narrow(f)));
+    a.Set("files", arr);
+    Command("import", a);
+    Toast(FormatW(L"开始导入 %zu 个文件", files.size()));
+  } else if (!dirs.empty()) {
+    Toast(FormatW(L"已添加 %zu 个文件夹", dirs.size()));
+  }
 }
 
 void App::RequestClose() {

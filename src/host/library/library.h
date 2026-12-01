@@ -46,6 +46,9 @@ class Library {
   void RescanFolderAsync(const std::string& id);  // one folder
   void OnFileChanged(const std::string& folderId, const std::vector<std::wstring>& paths);
   void MarkFolderState(const std::string& folderId, FolderState st);
+  // Re-applies per-item enable/disable from the config. Item state used to be refreshed only on a
+  // rescan, so flipping a switch in the grid had no effect until the library was scanned again.
+  void RefreshConfig();
 
   std::vector<MediaItem> Snapshot() const;
   std::vector<FolderStatus> FolderStatuses() const;

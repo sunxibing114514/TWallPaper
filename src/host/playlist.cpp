@@ -1,6 +1,7 @@
 #include "playlist.h"
 
 #include <algorithm>
+#include <unordered_set>
 
 #include "common/log.h"
 
@@ -11,8 +12,14 @@ void Playlist::Rebuild(const Config& cfg, const std::vector<MediaItem>& all) {
   items_.clear();
   weights_.clear();
   folderOrder_.clear();
+  // A folder switch only reached the library scan before, so switching a folder off kept every one
+  // of its files in the rotation until the next rescan.
+  std::unordered_set<std::string> off;
+  for (const auto& f : cfg.folders)
+    if (!f.enabled) off.insert(f.id);
   for (const auto& it : all) {
     if (!it.enabled || it.missing || it.unsupported) continue;
+    if (!off.empty() && off.count(it.folderId)) continue;
     items_.push_back(it);
   }
   // Weights need the resolver; approximate from item/folder overrides here.

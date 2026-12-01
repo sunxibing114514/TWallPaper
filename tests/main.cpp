@@ -86,6 +86,24 @@ static void TestConfig() {
   CHECK(store.ApplyPatch(patches, &err));
   CHECK(store.Snapshot().folders[0].enabled == false);
 
+  // An element that has no overrides yet must be created by the patch, not rejected. This is what
+  // makes the per-item switches work for media nobody has disabled before.
+  tw::Json p2 = tw::Json::MakeObject();
+  tw::Json path2 = tw::Json::MakeArray();
+  path2.Push(tw::Json("items"));
+  path2.Push(tw::Json("m_new"));
+  path2.Push(tw::Json("enabled"));
+  p2.Set("path", path2);
+  p2.Set("value", tw::Json(false));
+  tw::Json patches2 = tw::Json::MakeArray();
+  patches2.Push(p2);
+  CHECK(store.ApplyPatch(patches2, &err));
+  CHECK(store.Snapshot().items.size() == 1);
+  if (!store.Snapshot().items.empty()) {
+    CHECK(store.Snapshot().items[0].id == "m_new");
+    CHECK(store.Snapshot().items[0].enabled == false);
+  }
+
   // Three-level override resolution.
   tw::Config cfg2;
   cfg2.playback.mute = true;

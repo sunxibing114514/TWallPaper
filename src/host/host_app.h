@@ -43,6 +43,9 @@ class HostApp {
   void ReloadWatchers();
   void ShowNext(bool userInitiated);
   void ShowItemById(const std::string& id, bool fade);
+  // Moves on when the item on screen is no longer part of the playlist (folder switched off,
+  // removed, or its file deleted).
+  void EnsureCurrentPlayable();
   void OpenSettings();
   void SetAutostartReg(bool on);
   void UpdateRotationTimer();

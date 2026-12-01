@@ -516,11 +516,16 @@ void Ui::end() {
   // textW() returns device pixels; the box is laid out in logical units.
   const float sw = rt_->GetSize().width / scale_;
   const float sh = rt_->GetSize().height / scale_;
-  const float w = std::min(textW(snack_, 13) / scale_ + 48.0f, 520.0f);
-  Rect box{(sw - w) * 0.5f, sh - 72, (sw + w) * 0.5f, sh - 24};
+  const float maxW = std::min(520.0f, sw - 48.0f);
+  const float w = std::min(textW(snack_, 13) / scale_ + 48.0f, maxW);
+  // Long messages (paths, host errors) used to be cut at the single-line clip width. Wrap them and
+  // grow the box upwards instead, keeping it on screen.
+  const float th = textHeight(snack_, 13, std::max(40.0f, w - 40.0f), true);
+  const float h = std::max(40.0f, th + 16.0f);
+  Rect box{(sw - w) * 0.5f, sh - 24.0f - h, (sw + w) * 0.5f, sh - 24.0f};
   fill(box, 8, pal_.surfaceContainerHigh);
   stroke(box, 8, pal_.outlineVariant);
-  text(box, snack_, 13, pal_.onSurface, 1);
+  text({box.l + 12, box.t + 8, box.r - 12, box.b - 8}, snack_, 13, pal_.onSurface, 1, true);
 }
 
 }  // namespace tw

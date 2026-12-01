@@ -269,6 +269,8 @@ void Library::RescanFolderAsync(const std::string& id) {
   });
 }
 
+void Library::RefreshConfig() { ApplyConfigItems(); }
+
 void Library::ApplyConfigItems() {
   Config snap = cfg_.Snapshot();
   std::lock_guard<std::mutex> lk(mu_);

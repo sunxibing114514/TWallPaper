@@ -96,21 +96,6 @@ struct Pager {
     return false;
   }
 
-  void segmentRow(const std::wstring& label, const std::vector<std::wstring>& opts, int& sel,
-                  const std::vector<std::string>& path, const char* const* values = nullptr) {
-    Rect r = row(84);
-    ui.text({r.l, r.t, r.r, r.t + 22}, label, 14, pal.onSurface);
-    Rect seg{r.l, r.t + 26, r.r, r.b};
-    int nsel = ui.segmented(id(), seg, opts, sel);
-    if (nsel != sel) {
-      sel = nsel;
-      if (values)
-        act.patch(MakePatch(path, Json(std::string(values[nsel]))));
-      else
-        act.patch(MakePatch(path, Json(nsel)));
-    }
-  }
-
   void sliderRow(const std::wstring& label, float& value, float minV, float maxV,
                  const std::wstring& suffix, const std::vector<std::string>& path,
                  float displayScale = 1.0f) {
@@ -149,6 +134,9 @@ const Json* FolderStatusOf(const SettingsState& st, const std::string& id) {
 float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                   float w, int page) {
   Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  // Expire the "confirm remove" arming so an old click cannot delete a folder minutes later.
+  if (!st.removeConfirmId.empty() && GetTickCount64() - st.removeConfirmAt > 5000)
+    st.removeConfirmId.clear();
   p.title(L"媒体库", L"只保存文件夹路径引用，不复制、不改名、不转码。");
   if (ui.button(p.id(), {x, p.y, x + 150, p.y + 40}, L"添加文件夹", BtnStyle::Filled)) {
     std::wstring dir = st.pickFolder ? st.pickFolder() : L"";
@@ -192,7 +180,9 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
 
     Rect btn1{card.l + 16, card.t + 68, card.l + 100, card.t + 96};
     Rect btn2{card.l + 108, card.t + 68, card.l + 200, card.t + 96};
-    Rect btn3{card.l + 208, card.t + 68, card.l + 308, card.t + 96};
+    Rect btn3{card.l + 208, card.t + 68, card.l + 300, card.t + 96};
+    Rect btn4{card.l + 308, card.t + 68, card.l + 388, card.t + 96};
+    const bool armed = st.removeConfirmId == f.id;
     if (ui.button(p.id(), btn1, L"详情", BtnStyle::Text)) {
       st.selectedFolder = f.id;
       act.goPage(kPageFolder);
@@ -218,6 +208,20 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
         a.Set("folderId", f.id);
         a.Set("path", Narrow(dir));
         act.command("relocate_folder", a);
+      }
+    }
+    if (ui.button(p.id(), btn4, armed ? L"确认移除" : L"移除", BtnStyle::Text)) {
+      if (armed) {
+        st.removeConfirmId.clear();
+        // Only the reference is dropped; the folder on disk is untouched.
+        Json a = Json::MakeObject();
+        a.Set("folderId", f.id);
+        act.command("remove_folder", a);
+        if (st.selectedFolder == f.id) st.selectedFolder.clear();
+      } else {
+        st.removeConfirmId = f.id;
+        st.removeConfirmAt = GetTickCount64();
+        act.toast(L"再点一次「确认移除」；只删除引用，磁盘上的文件会保留");
       }
     }
     p.y += 112;
@@ -249,12 +253,14 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
   int col = 0;
   int shown = 0;
   const bool cull = st.HasView();
-  // Iterate the snapshot array in place. Copying every matching item into a vector first made a
-  // 5000-item library allocate 5000 Json trees on every single frame (every mouse move).
+  // Walk this folder's slice of the library only (index built once per snapshot) instead of the
+  // whole library with a string compare and an allocation per item on every frame.
   const auto* allItems = st.snapshot["items"].arrayPtr();
-  if (allItems) {
-    for (const auto& it : *allItems) {
-      if (it["folderId"].AsString() != fc->id) continue;
+  const std::vector<size_t>* mine = allItems ? st.ItemsFor(fc->id) : nullptr;
+  if (allItems && mine) {
+    for (size_t idx : *mine) {
+      if (idx >= allItems->size()) continue;
+      const Json& it = (*allItems)[idx];
       ++shown;
       Rect r{cx, cy, cx + cell, cy + cell + 46};
       // Skip the work for cards that are scrolled out of sight.
@@ -286,9 +292,11 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
         ui.text(image, L"缺失", 13, pal.onError, 1);
       }
       std::wstring label = ui.ellipsize(name, 12, cell - 16);
-      ui.text({r.l + 8, r.t + cell - 8, r.r - 8, r.t + cell + 14}, label, 12, pal.onSurface);
+      ui.text({r.l + 8, r.t + cell - 8, r.r - 8, r.t + cell + 12}, label, 12, pal.onSurface);
       bool en = it["enabled"].AsBool(true);
-      Rect tgl{r.l + 8, r.t + cell + 12, r.r - 8, r.t + cell + 46};
+      // The switch is 32px tall by design; give it exactly that band so the label above it is never
+      // overlapped by the track.
+      Rect tgl{r.l + 8, r.t + cell + 14, r.r - 8, r.t + cell + 46};
       if (ui.toggle(StableId("item", it["id"].AsString()), tgl, en))
         act.patch(MakePatch({"items", it["id"].AsString(), "enabled"}, Json(en)));
 
@@ -318,9 +326,9 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
   std::string fitVal = fc->ov.fitMode.value_or(st.cfg.playback.fitMode);
   fitSel = IndexOf(NormalizeFitMode(fitVal), kFitValues, 5);
   std::vector<std::wstring> fits(std::begin(kFitLabels), std::end(kFitLabels));
-  Rect segRow = p.row(84);
+  Rect segRow = p.row(66);
   ui.text({segRow.l, segRow.t, segRow.r, segRow.t + 22}, L"显示模式", 14, pal.onSurface);
-  int nsel = ui.segmented(p.id(), {segRow.l, segRow.t + 26, segRow.r, segRow.b}, fits, fitSel);
+  int nsel = ui.segmented(p.id(), {segRow.l, segRow.t + 22, segRow.r, segRow.t + 62}, fits, fitSel);
   if (nsel != fitSel)
     act.patch(MakePatch({"folders", fc->id, "overrides", "fitMode"},
                         Json(std::string(kFitValues[nsel]))));
@@ -363,9 +371,9 @@ float RotationPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
   int order = st.cfg.rotation.order == "random" ? 1 : (st.cfg.rotation.order == "mixed" ? 2 : 0);
   static const char* orders[] = {"sequential", "random", "mixed"};
   {
-    Rect r = p.row(84);
+    Rect r = p.row(66);
     ui.text({r.l, r.t, r.r, r.t + 22}, L"顺序", 14, pal.onSurface);
-    int no = ui.segmented(p.id(), {r.l, r.t + 26, r.r, r.b}, {L"列表", L"随机", L"混合"}, order);
+    int no = ui.segmented(p.id(), {r.l, r.t + 22, r.r, r.t + 62}, {L"列表", L"随机", L"混合"}, order);
     if (no != order)
       act.patch(MakePatch({"rotation", "order"}, Json(std::string(orders[no]))));
   }
@@ -374,18 +382,18 @@ float RotationPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
                   ? 1
                   : (st.cfg.rotation.crossFolder == "weighted" ? 2 : 0);
   std::vector<std::wstring> crossLabels = {L"统一池", L"轮流文件夹", L"按权重"};
-  Rect cr = p.row(84);
+  Rect cr = p.row(66);
   ui.text({cr.l, cr.t, cr.r, cr.t + 22}, L"跨文件夹策略", 14, pal.onSurface);
-  int ncross = ui.segmented(p.id(), {cr.l, cr.t + 26, cr.r, cr.b}, crossLabels, cross);
+  int ncross = ui.segmented(p.id(), {cr.l, cr.t + 22, cr.r, cr.t + 62}, crossLabels, cross);
   static const char* crosses[] = {"pool", "round_robin", "weighted"};
   if (ncross != cross)
     act.patch(MakePatch({"rotation", "crossFolder"}, Json(std::string(crosses[ncross]))));
 
   int tr = st.cfg.rotation.transition == "none" ? 0 : 1;
   {
-    Rect r = p.row(84);
+    Rect r = p.row(66);
     ui.text({r.l, r.t, r.r, r.t + 22}, L"过渡", 14, pal.onSurface);
-    int ntr = ui.segmented(p.id(), {r.l, r.t + 26, r.r, r.b}, {L"无", L"淡入淡出"}, tr);
+    int ntr = ui.segmented(p.id(), {r.l, r.t + 22, r.r, r.t + 62}, {L"无", L"淡入淡出"}, tr);
     if (ntr != tr)
       act.patch(MakePatch({"rotation", "transition", "type"}, Json(ntr == 0 ? "none" : "fade")));
   }
@@ -411,13 +419,26 @@ float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
   p.switchRow(L"壁纸总开关", L"关闭后立即停止解码、释放 GPU 纹理", wall, {"wallpaperEnabled"});
 
   bool mute = st.cfg.playback.mute;
-  p.switchRow(L"静音", L"默认静音；关闭后启用音频管线", mute, {"playback", "mute"});
+  const bool muteToggled =
+      p.switchRow(L"静音", L"默认静音；关闭后启用音频管线", mute, {"playback", "mute"});
+  // Unmuting a wall that was shipped muted at 0% volume produces silence and looks like a broken
+  // switch; give it an audible starting level in the same edit.
+  if (muteToggled && !mute && st.cfg.playback.volume <= 0.001)
+    act.patch(MakePatch({"playback", "volume"}, Json(0.6)));
   float vol = (float)(st.cfg.playback.volume * 100.0);
   ui.text({x, p.y, x + w, p.y + 20}, FormatW(L"音量 %.0f%%", vol), 13, pal.onSurface);
   p.y += 22;
   float vv = vol / 100.0f;
   if (ui.slider(p.id(), {x, p.y, x + w, p.y + 40}, vv, 0.0f, 1.0f, L"%")) {
-    act.patch(MakePatch({"playback", "volume"}, Json((double)vv)));
+    // Dragging the volume up while muted is an obvious request for sound, so the mute is lifted in
+    // the same batch — otherwise the slider moves and nothing is audible.
+    Json batch = MakePatch({"playback", "volume"}, Json((double)vv));
+    if (st.cfg.playback.mute && vv > 0.001f) {
+      Json unmute = MakePatch({"playback", "mute"}, Json(false));
+      const auto* only = unmute.arrayPtr();
+      if (only && !only->empty()) batch.Push((*only)[0]);
+    }
+    act.patch(batch);
   }
   p.y += 48;
 
@@ -436,16 +457,16 @@ float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
 
   int q = IndexOf(st.cfg.playback.qualityCap, kQualityValues, 6);
   std::vector<std::wstring> qLabels(std::begin(kQualityLabels), std::end(kQualityLabels));
-  Rect qr = p.row(84);
+  Rect qr = p.row(66);
   ui.text({qr.l, qr.t, qr.r, qr.t + 22}, L"输出分辨率上限（GPU 缩放）", 14, pal.onSurface);
-  int nq = ui.segmented(p.id(), {qr.l, qr.t + 26, qr.r, qr.b}, qLabels, q);
+  int nq = ui.segmented(p.id(), {qr.l, qr.t + 22, qr.r, qr.t + 62}, qLabels, q);
   if (nq != q)
     act.patch(MakePatch({"playback", "qualityCap"}, Json(std::string(kQualityValues[nq]))));
 
   int fpsIdx = st.cfg.playback.fpsCap == 30 ? 1 : (st.cfg.playback.fpsCap == 60 ? 2 : 0);
-  Rect fr = p.row(84);
+  Rect fr = p.row(66);
   ui.text({fr.l, fr.t, fr.r, fr.t + 22}, L"帧率上限", 14, pal.onSurface);
-  int nf = ui.segmented(p.id(), {fr.l, fr.t + 26, fr.r, fr.b}, {L"原生", L"30", L"60"}, fpsIdx);
+  int nf = ui.segmented(p.id(), {fr.l, fr.t + 22, fr.r, fr.t + 62}, {L"原生", L"30", L"60"}, fpsIdx);
   if (nf != fpsIdx) {
     int caps[3] = {0, 30, 60};
     act.patch(MakePatch({"playback", "fpsCap"}, Json(caps[nf])));
@@ -457,9 +478,9 @@ float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
 
   int fit = IndexOf(st.cfg.playback.fitMode, kFitValues, 5);
   std::vector<std::wstring> fits(std::begin(kFitLabels), std::end(kFitLabels));
-  Rect sr = p.row(84);
+  Rect sr = p.row(66);
   ui.text({sr.l, sr.t, sr.r, sr.t + 22}, L"显示模式", 14, pal.onSurface);
-  int ns = ui.segmented(p.id(), {sr.l, sr.t + 26, sr.r, sr.b}, fits, fit);
+  int ns = ui.segmented(p.id(), {sr.l, sr.t + 22, sr.r, sr.t + 62}, fits, fit);
   if (ns != fit) act.patch(MakePatch({"playback", "fitMode"}, Json(std::string(kFitValues[ns]))));
 
   p.section(L"省电策略");
@@ -496,17 +517,17 @@ float WatchingPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
 
   int mode = st.cfg.importDefaultMode == "move" ? 1
              : (st.cfg.importDefaultMode == "reference" ? 2 : 0);
-  Rect mr = p.row(84);
+  Rect mr = p.row(66);
   ui.text({mr.l, mr.t, mr.r, mr.t + 22}, L"导入默认方式", 14, pal.onSurface);
-  int nm = ui.segmented(p.id(), {mr.l, mr.t + 26, mr.r, mr.b}, {L"复制", L"移动", L"仅引用"}, mode);
+  int nm = ui.segmented(p.id(), {mr.l, mr.t + 22, mr.r, mr.t + 62}, {L"复制", L"移动", L"仅引用"}, mode);
   static const char* modes[] = {"copy", "move", "reference"};
   if (nm != mode) act.patch(MakePatch({"importDefaultMode"}, Json(std::string(modes[nm]))));
 
   int conflict = st.cfg.importConflictPolicy == "skip" ? 1
                  : (st.cfg.importConflictPolicy == "overwrite" ? 2 : 0);
-  Rect cr = p.row(84);
+  Rect cr = p.row(66);
   ui.text({cr.l, cr.t, cr.r, cr.t + 22}, L"冲突策略", 14, pal.onSurface);
-  int nc = ui.segmented(p.id(), {cr.l, cr.t + 26, cr.r, cr.b}, {L"重命名", L"跳过", L"覆盖"}, conflict);
+  int nc = ui.segmented(p.id(), {cr.l, cr.t + 22, cr.r, cr.t + 62}, {L"重命名", L"跳过", L"覆盖"}, conflict);
   static const char* conflicts[] = {"rename", "skip", "overwrite"};
   if (nc != conflict)
     act.patch(MakePatch({"importConflictPolicy"}, Json(std::string(conflicts[nc]))));
@@ -531,9 +552,9 @@ float AppearancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act
   p.title(L"外观", L"MD3 色彩体系；Win10 不使用 Mica/Acrylic，背景为自绘 surface 色。");
   int theme = st.cfg.appearance.themeMode == "light" ? 1
               : (st.cfg.appearance.themeMode == "dark" ? 2 : 0);
-  Rect tr = p.row(84);
+  Rect tr = p.row(66);
   ui.text({tr.l, tr.t, tr.r, tr.t + 22}, L"明暗模式", 14, pal.onSurface);
-  int nt = ui.segmented(p.id(), {tr.l, tr.t + 26, tr.r, tr.b}, {L"跟随系统", L"浅色", L"深色"}, theme);
+  int nt = ui.segmented(p.id(), {tr.l, tr.t + 22, tr.r, tr.t + 62}, {L"跟随系统", L"浅色", L"深色"}, theme);
   static const char* themes[] = {"system", "light", "dark"};
   if (nt != theme)
     act.patch(MakePatch({"appearance", "themeMode"}, Json(std::string(themes[nt]))));
@@ -564,9 +585,9 @@ float BehaviorPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
   Pager p{ui, pal, st, act, x, y, w, page * 1000};
   p.title(L"行为", L"关闭设置面板后的行为、开机自启与托盘。");
   int close = st.cfg.closeUiBehavior == "exit_all" ? 1 : 0;
-  Rect cr = p.row(84);
+  Rect cr = p.row(66);
   ui.text({cr.l, cr.t, cr.r, cr.t + 22}, L"关闭设置面板时", 14, pal.onSurface);
-  int nc = ui.segmented(p.id(), {cr.l, cr.t + 26, cr.r, cr.b}, {L"隐藏到任务栏", L"退出整个程序"},
+  int nc = ui.segmented(p.id(), {cr.l, cr.t + 22, cr.r, cr.t + 62}, {L"隐藏到任务栏", L"退出整个程序"},
                         close);
   static const char* closes[] = {"hide_to_tray", "exit_all"};
   if (nc != close)
@@ -680,6 +701,18 @@ float AboutPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, flo
 }
 
 }  // namespace
+
+void SettingsState::ReindexItems() {
+  itemsByFolder.clear();
+  const auto* arr = snapshot["items"].arrayPtr();
+  if (!arr) return;
+  for (size_t i = 0; i < arr->size(); ++i) itemsByFolder[(*arr)[i]["folderId"].AsString()].push_back(i);
+}
+
+const std::vector<size_t>* SettingsState::ItemsFor(const std::string& folderId) const {
+  auto it = itemsByFolder.find(folderId);
+  return it == itemsByFolder.end() ? nullptr : &it->second;
+}
 
 Json MakePatch(const std::vector<std::string>& path, Json value) {
   Json patches = Json::MakeArray();
