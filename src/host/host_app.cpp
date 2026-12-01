@@ -868,7 +868,9 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           lastClick = now;
           OpenSettings();
         }
-      } else if (ev == WM_CONTEXTMENU || ev == NIN_POPUP || ev == WM_RBUTTONUP) {
+      } else if (ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP || ev == (WM_APP + 6) /* NIN_POPUP */) {
+        // WM_APP+6 is NIN_POPUP (Shift+F10 / Menu key on the tray icon) under NOTIFYICON_VERSION_4;
+        // spelled out because the SDK header does not always define the name.
         POINT pt;
         GetCursorPos(&pt);
         tray_.ShowMenu(pt, cfg_.GetSnapshot().wallpaperEnabled, rotationPaused_,

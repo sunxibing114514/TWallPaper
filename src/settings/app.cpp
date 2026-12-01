@@ -91,8 +91,8 @@ int App::Run(HINSTANCE inst, int attachPid) {
   // here (both scaled), so mixing them is consistent; we only clamp the physical-pixel desired size
   // into that space.
   const RECT wa = WorkArea();
-  const int availW = std::max(640, wa.right - wa.left);
-  const int availH = std::max(480, wa.bottom - wa.top);
+  const int availW = std::max(640, (int)(wa.right - wa.left));
+  const int availH = std::max(480, (int)(wa.bottom - wa.top));
   const int wantW = (int)(1040 * dpi_ / 96.0);
   const int wantH = (int)(760 * dpi_ / 96.0);
   const int w = std::min(wantW, availW);
