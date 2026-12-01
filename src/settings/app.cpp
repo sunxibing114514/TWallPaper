@@ -127,11 +127,17 @@ bool App::EnsureTarget(const RECT& rc) {
   if (!d2d_) return false;
   const UINT w = (UINT)std::max<LONG>(1, rc.right - rc.left);
   const UINT h = (UINT)std::max<LONG>(1, rc.bottom - rc.top);
+  // Keep the render target at 96 DPI and use the physical client size as the backing store. The
+  // whole UI lays out in pixels (rt->GetSize() == client size == the space mouse messages report),
+  // and the fonts are created as size*scale_ for DWrite. If the target carried the monitor DPI,
+  // DrawText would convert those fonts again (DPI/96) on top of the scale_ we already applied, so
+  // every glyph rendered ~scale_ too large for its box — text overflowed/crammed and hit-testing
+  // (which uses the pixel-space rects) no longer matched what the user saw. At 96 DPI the DIP and
+  // pixel spaces coincide, so layout, drawing and clicks all share one coordinate space.
   if (FAILED(d2d_->CreateHwndRenderTarget(
           D2D1::RenderTargetProperties(
               D2D1_RENDER_TARGET_TYPE_DEFAULT,
-              D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE), (float)dpi_,
-              (float)dpi_),
+              D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
           D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(w, h)), rt_.put())))
     return false;
   rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
