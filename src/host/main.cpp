@@ -6,6 +6,7 @@
 #include "common/log.h"
 #include "common/paths.h"
 #include "common/util.h"
+#include "common/window_msg.h"
 #include "common/win_version.h"
 #include "host_app.h"
 
@@ -38,6 +39,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     // settings" instead of silently doing nothing.
     LOGI("second instance detected, opening settings");
     CloseHandle(mutex);
+    if (HWND existing = FindWindowW(tw::kSettingsClass, nullptr)) {
+      DWORD pid = 0;
+      GetWindowThreadProcessId(existing, &pid);
+      if (pid) AllowSetForegroundWindow(pid);
+      if (PostMessageW(existing, tw::kMsgShowSettings, 0, 0)) {
+        tw::LogShutdown();
+        return 0;
+      }
+    }
     const std::wstring exe = tw::JoinPath(tw::DirOf(tw::ExePath()), L"TWallPaper.Settings.exe");
     if (tw::FileExists(exe)) {
       std::wstring cmd = L"\"" + exe + L"\"";

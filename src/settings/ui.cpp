@@ -54,6 +54,7 @@ void Ui::resetFormatCache() {
   for (auto& kv : fmtCache_)
     if (kv.second) kv.second->Release();
   fmtCache_.clear();
+  textHCache_.clear();
   if (baseFmt_) {
     baseFmt_->Release();
     baseFmt_ = nullptr;
@@ -135,13 +136,56 @@ float Ui::textW(const std::wstring& s, float size) {
 
 float Ui::textHeight(const std::wstring& s, float size, float width, bool wrap) {
   if (!dw_ || s.empty()) return size * 1.4f;
+  std::wstring key = s;
+  key += L'\x1f';
+  key += std::to_wstring((int)(size * 10));
+  key += L'/';
+  key += std::to_wstring((int)(width * 2));
+  key += wrap ? L'w' : L'n';
+  auto cached = textHCache_.find(key);
+  if (cached != textHCache_.end()) return cached->second;
   ComPtr<IDWriteTextLayout> layout;
-  if (FAILED(dw_->CreateTextLayout(s.c_str(), (UINT32)s.size(), format(size, 0, wrap),
-                                   std::max(1.0f, width * scale_), 4000, layout.put())))
-    return size * 1.4f;
-  DWRITE_TEXT_METRICS m{};
-  if (FAILED(layout->GetMetrics(&m)) || m.height <= 0) return size * 1.4f;
-  return m.height / scale_ + 2.0f;
+  float h = size * 1.4f;
+  if (SUCCEEDED(dw_->CreateTextLayout(s.c_str(), (UINT32)s.size(), format(size, 0, wrap),
+                                      std::max(1.0f, width * scale_), 4000, layout.put()))) {
+    DWRITE_TEXT_METRICS m{};
+    if (SUCCEEDED(layout->GetMetrics(&m)) && m.height > 0) h = m.height / scale_ + 2.0f;
+  }
+  if (textHCache_.size() > 512) textHCache_.clear();
+  textHCache_[std::move(key)] = h;
+  return h;
+}
+
+std::wstring Ui::ellipsize(const std::wstring& s, float size, float width) {
+  if (s.empty() || width <= 0.0f) return s;
+  // Cheap pre-check first: laying out every visible label each frame just to learn that it fits
+  // was measurably expensive on a 200-item grid. CJK glyphs are ~1em wide, Latin ~0.55em.
+  float est = 0.0f;
+  for (wchar_t c : s) est += (c >= 0x2E80 ? 1.0f : 0.55f) * size;
+  if (est <= width * 0.98f) return s;
+  const float avail = width * scale_;
+  if (textW(s, size) <= avail) return s;
+  static const std::wstring kEll = L"…";
+  const float ellW = textW(kEll, size);
+  if (ellW >= avail) return kEll;
+  auto fits = [&](size_t n) {
+    std::wstring cand = s.substr(0, n);
+    cand += kEll;
+    return textW(cand, size) <= avail;
+  };
+  size_t lo = 0, hi = s.size();
+  while (lo < hi) {
+    size_t mid = (lo + hi + 1) / 2;
+    if (mid < s.size() && (s[mid] & 0xFC00) == 0xDC00) --mid;  // never split a surrogate pair
+    if (mid <= lo) break;                                      // no progress left: keep `lo`
+    if (fits(mid))
+      lo = mid;
+    else
+      hi = mid - 1;
+  }
+  std::wstring out = s.substr(0, lo);
+  while (!out.empty() && (out.back() & 0xFC00) == 0xD800) out.pop_back();
+  return out + kEll;
 }
 
 void Ui::circle(float cx, float cy, float radius, D2D1_COLOR_F color) {
@@ -187,21 +231,37 @@ float Ui::state(int id, Rect r) {
   return v;
 }
 
-bool Ui::hovered(int, Rect r) { return r.contains(in_.x, in_.y); }
+bool Ui::reachable(float x, float y) const {
+  // clips_ holds device-space rects (Dev() already applied), so compare in that space.
+  const float px = x * scale_, py = y * scale_;
+  for (const auto& c : clips_)
+    if (px < c.left || px > c.right || py < c.top || py > c.bottom) return false;
+  return true;
+}
+
+bool Ui::hovered(int, Rect r) { return r.contains(in_.x, in_.y) && reachable(in_.x, in_.y); }
 
 bool Ui::clicked(int id, Rect r) {
   bool result = false;
-  if (in_.pressed && r.contains(in_.x, in_.y)) {
+  const bool hit = r.contains(in_.x, in_.y) && reachable(in_.x, in_.y);
+  if (in_.pressed && hit) {
     activeId_ = id;
     focusId = id;
     rippleStart_[id] = GetTickCount64();
     rippleOrigin_[id] = D2D1::Point2F(in_.x, in_.y);
   }
   if (in_.released && activeId_ == id) {
-    if (r.contains(in_.x, in_.y)) result = true;
+    if (hit) result = true;
     activeId_ = 0;
   }
   return result;
+}
+
+void Ui::cancelInteraction() {
+  activeId_ = 0;
+  in_.down = false;
+  in_.pressed = false;
+  in_.released = false;
 }
 
 void Ui::ripple(int id, Rect r) {
@@ -261,14 +321,24 @@ bool Ui::button(int id, Rect r, const std::wstring& label, BtnStyle style) {
 
 bool Ui::toggle(int id, Rect r, bool& value) {
   focusOrder_.push_back(id);
-  const float h = 32 * scale_, w = 52 * scale_;
+  // Logical units: circle()/fill() apply scale_ themselves. Multiplying by scale_ here made the
+  // painted switch ~1.5x larger than the rect that is hit-tested, so at 125%/150% DPI a tap on the
+  // visible knob landed outside the control.
+  const float h = 32.0f, w = 52.0f;
   Rect track{r.r - w, (r.t + r.b) * 0.5f - h * 0.5f, r.r, (r.t + r.b) * 0.5f + h * 0.5f};
+  if (track.l < r.l) {  // very narrow row: keep the switch inside it
+    track.r = r.r;
+    track.l = std::max(r.l, track.r - w);
+  }
   float st = state(id, track);
-  bool activated = clicked(id, track) || keyActivate(id);
+  // The whole row is the touch target: a 32px switch is below the ~7mm comfort size on a tablet.
+  bool activated = clicked(id, r) || keyActivate(id);
   if (activated) value = !value;
 
   float t = value ? 1.0f : 0.0f;
-  float& anim = state_[id * 7919 + 13];
+  // Unsigned arithmetic: a stable widget id derived from an item hash can exceed INT_MAX/7919 and
+  // a signed overflow here is undefined behaviour.
+  float& anim = state_[(int)((unsigned)id * 7919u + 13u)];
   anim += (t - anim) * std::min(1.0f, dt_ * 18.0f);
   D2D1_COLOR_F trackColor = value ? pal_.primary : pal_.surfaceContainerHigh;
   if (!value) {
@@ -294,7 +364,6 @@ bool Ui::toggle(int id, Rect r, bool& value) {
     }
   }
   if (focusId == id) stroke(track.inset(-3), h * 0.5f + 3, pal_.primary, 2);
-  (void)activated;
   return activated;
 }
 
@@ -303,11 +372,13 @@ bool Ui::slider(int id, Rect r, float& value, float minV, float maxV, const std:
   focusOrder_.push_back(id);
   Rect track{r.l, (r.t + r.b) * 0.5f - 2, r.r, (r.t + r.b) * 0.5f + 2};
   bool changed = false;
-  bool hit = r.contains(in_.x, in_.y);
+  const bool hit = r.contains(in_.x, in_.y) && reachable(in_.x, in_.y);
   if (in_.down && (activeId_ == id || (hit && activeId_ == 0))) {
     if (in_.pressed && hit) {
       activeId_ = id;
       focusId = id;
+      rippleStart_[id] = GetTickCount64();
+      rippleOrigin_[id] = D2D1::Point2F(in_.x, in_.y);
     }
     float t = std::clamp((in_.x - track.l) / std::max(1.0f, track.w()), 0.0f, 1.0f);
     float nv = minV + (maxV - minV) * t;
@@ -332,8 +403,10 @@ bool Ui::slider(int id, Rect r, float& value, float minV, float maxV, const std:
   fill(act, 2, pal_.primary);
   float cx = track.l + track.w() * t;
   float hover = hit ? 1.0f : 0.0f;
-  circle(cx, (track.t + track.b) * 0.5f, (10 + 4 * hover) * scale_, pal_.primary);
-  if (focusId == id) circle(cx, (track.t + track.b) * 0.5f, 16 * scale_, WithAlpha(pal_.primary, 0.18f));
+  // Radii are logical: circle() already scales them (this used to double-apply the DPI factor).
+  circle(cx, (track.t + track.b) * 0.5f, 10 + 4 * hover, pal_.primary);
+  if (focusId == id)
+    circle(cx, (track.t + track.b) * 0.5f, 16, WithAlpha(pal_.primary, 0.18f));
   return changed;
 }
 
@@ -350,7 +423,7 @@ int Ui::segmented(int id, Rect r, const std::vector<std::wstring>& labels, int s
     if (on) {
       fill(seg.inset(3), (seg.h() - 6) * 0.5f, pal_.secondaryContainer);
     }
-    if (seg.contains(in_.x, in_.y) && in_.pressed) {
+    if (in_.pressed && seg.contains(in_.x, in_.y) && reachable(in_.x, in_.y)) {
       result = i;
       focusId = id;
     }

@@ -83,6 +83,12 @@ class Engine {
   void RequestNextLocked(const char* why);
   void DrawOnceLocked();
   void TickVideoLocked();
+  // Re-resolves the three-level overrides and pushes volume/mute/rate straight into the running
+  // player. Without this the settings sliders only took effect on the next item: a config patch
+  // merely set `dirty_`, which the video path never reads.
+  void ApplyLiveConfigLocked();
+  int CapHeightFor(const Effective& e, const Config& cfg) const;
+  int FpsCapFor(const Config& cfg) const;
 
   Deps deps_;
   std::thread thread_;
@@ -92,6 +98,7 @@ class Engine {
   std::atomic<bool> enabled_{true};
   std::atomic<bool> paused_{false};
   std::atomic<bool> dirty_{true};
+  std::atomic<bool> cfgDirty_{true};
   std::atomic<bool> redraw_{false};
   std::atomic<bool> lowPower_{false};
   std::atomic<bool> needsNext_{false};
@@ -114,6 +121,8 @@ class Engine {
   std::string lastError_;
   Effective eff_;
   int fpsCap_ = 0;
+  int openedCapH_ = -1;  // output height the current decoder was opened with
+  bool openedHw_ = true;  // hardware-decode flag the current decoder was opened with
   int presentedFrames_ = 0;
   int measuredFps_ = 0;
   int64_t fpsWindowStart_ = 0;

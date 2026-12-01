@@ -53,6 +53,9 @@ class Ui {
   // Height the text needs when wrapped to `width` logical units. Lets pages size their boxes from
   // the real text instead of a guess, so nothing gets cut off.
   float textHeight(const std::wstring& s, float size, float width, bool wrap = true);
+  // Shortens `s` with a trailing ellipsis so it fits in `width` logical units. File names and
+  // folder paths are user data: drawing them into a fixed box used to cut them mid-glyph.
+  std::wstring ellipsize(const std::wstring& s, float size, float width);
   void circle(float cx, float cy, float radius, D2D1_COLOR_F color);
   void drawBitmap(ID2D1Bitmap* bmp, Rect r, float opacity = 1.0f);
 
@@ -72,12 +75,19 @@ class Ui {
   int focusId = 0;
   void focusNext(bool backwards);
   bool keyActivate(int id);
+  // Input capture was stolen (alt-tab, a modal dialog, a UAC prompt): drop the pressed widget so a
+  // slider does not keep chasing a mouse that is no longer ours.
+  void cancelInteraction();
 
   IDWriteFactory* dwrite() const { return dw_; }
 
  private:
   bool clicked(int id, Rect r);
   bool hovered(int id, Rect r);
+  // True when (x,y) is inside every clip currently pushed. Widgets scrolled under the header keep
+  // their rects; without this they stay clickable while invisible, which reads as "taps land on the
+  // wrong control".
+  bool reachable(float x, float y) const;
   float state(int id, Rect r);
   void ripple(int id, Rect r);
   IDWriteTextFormat* format(float size, int align, bool wrap);
@@ -99,6 +109,9 @@ class Ui {
   std::unordered_map<int, ULONGLONG> rippleStart_;
   std::unordered_map<int, D2D1_POINT_2F> rippleOrigin_;
   std::unordered_map<int, IDWriteTextFormat*> fmtCache_;
+  // Measured wrapped-text heights. Pages measure their notes from the real text on every frame;
+  // creating a text layout for each one 60 times a second showed up as input lag on big pages.
+  std::unordered_map<std::wstring, float> textHCache_;
   std::vector<int> focusOrder_;
   int activeId_ = 0;
   std::vector<D2D1_RECT_F> clips_;

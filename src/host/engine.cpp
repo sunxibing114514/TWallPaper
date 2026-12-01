@@ -98,7 +98,45 @@ void Engine::ShowItem(const MediaItem& item, bool fade) {
 
 void Engine::OnConfigChanged() {
   dirty_ = true;
+  cfgDirty_ = true;
   if (wake_) SetEvent(wake_);
+}
+
+int Engine::CapHeightFor(const Effective& e, const Config& cfg) const {
+  int capH = QualityCapHeight(e.qualityCap);
+  if (lowPower_ && cfg.power.batteryDowngrade) capH = capH > 0 ? std::min(capH, 720) : 720;
+  return capH;
+}
+
+int Engine::FpsCapFor(const Config& cfg) const {
+  int fps = cfg.playback.fpsCap;
+  if (lowPower_ && cfg.power.batteryDowngrade) fps = fps > 0 ? std::min(fps, 30) : 30;
+  return fps;
+}
+
+void Engine::ApplyLiveConfigLocked() {
+  if (!hasItem_) return;
+  const Config snap = deps_.cfg->Snapshot();
+  eff_ = deps_.cfg->Resolve(item_.folderId, item_.id);
+  fpsCap_ = FpsCapFor(snap);
+  if (player_) {
+    // Gain and rate are applied to the live pipeline, so dragging the volume slider or the speed
+    // slider is audible/visible while the wallpaper keeps playing. Audio first: SetRate() suspends
+    // the audio when the picture runs at a rate the sink cannot follow.
+    player_->SetAudio(eff_.mute, eff_.volume);
+    player_->SetRate(eff_.playbackRate);
+  }
+  const int capH = CapHeightFor(eff_, snap);
+  const bool hw = snap.playback.hardwareDecode;
+  if (isVideo_ && player_ && (capH != openedCapH_ || hw != openedHw_)) {
+    // Output size and the decoder itself are fixed at Open(); re-open to honour a new cap or a
+    // hardware/software switch. Volume, mute and rate above never need this.
+    LOGI("decoder settings changed (cap %d -> %d, hw %d -> %d), reopening the current item",
+         openedCapH_, capH, openedHw_ ? 1 : 0, hw ? 1 : 0);
+    pendingItem_ = item_;
+    pendingFade_ = false;
+  }
+  dirty_ = true;
 }
 
 void Engine::OnMonitorsChanged() {
@@ -132,18 +170,16 @@ bool Engine::LoadItemLocked(const MediaItem& item) {
   decodeMode_ = "none";
 
   eff_ = deps_.cfg->Resolve(item.folderId, item.id);
-  int capH = QualityCapHeight(eff_.qualityCap);
-  fpsCap_ = cfgSnap.playback.fpsCap;
-  if (lowPower_ && cfgSnap.power.batteryDowngrade) {
-    capH = capH > 0 ? std::min(capH, 720) : 720;
-    fpsCap_ = fpsCap_ > 0 ? std::min(fpsCap_, 30) : 30;
-  }
+  const int capH = CapHeightFor(eff_, cfgSnap);
+  fpsCap_ = FpsCapFor(cfgSnap);
+  openedCapH_ = item.isVideo ? capH : -1;
+  openedHw_ = cfgSnap.playback.hardwareDecode;
 
   if (item.isVideo) {
     auto p = std::make_unique<VideoPlayer>();
     std::string err;
     if (!p->Open(*deps_.d3d, item.path, capH, cfgSnap.playback.hardwareDecode, !eff_.mute,
-                 eff_.mute, eff_.volume, &err)) {
+                 eff_.mute, eff_.volume, eff_.playbackRate, &err)) {
       LOGE("open failed: %s (%s)", Narrow(item.name).c_str(), err.c_str());
       lastError_ = err;
       return false;
@@ -175,6 +211,7 @@ void Engine::CloseMediaLocked() {
   image_ = Texture2DRes{};
   decodeMode_ = "none";
   lastPresentHns_ = 0;
+  openedCapH_ = -1;
 }
 
 void Engine::CapturePrevLocked(ID3D11Texture2D* src) {
@@ -299,6 +336,10 @@ void Engine::ThreadMain() {
   SetThreadDescription(GetCurrentThread(), L"TWallPaper.Render");
   for (;;) {
     if (!running_) break;
+    if (cfgDirty_.exchange(false)) {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      ApplyLiveConfigLocked();
+    }
     bool hasPending = false;
     {
       std::lock_guard<std::mutex> lk(stateMu_);

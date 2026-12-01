@@ -130,7 +130,7 @@ class AudioFeeder {
   ~AudioFeeder() { Stop(); }
 
   bool Start(const std::wstring& path, IMFPresentationClock* clock, bool muted, double volume,
-             std::string* err) {
+             LONGLONG startHns, std::string* err) {
     if (!EnsureMfStartup()) {
       if (err) *err = "MF unavailable";
       return false;
@@ -165,9 +165,22 @@ class AudioFeeder {
     UINT32 bits = 16;
     if (SUCCEEDED(actual->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits)) && bits == 0) bits = 16;
     bitsPerSample_ = bits;
+    GUID sub{};
+    if (SUCCEEDED(actual->GetGUID(MF_MT_SUBTYPE, &sub))) floatFormat_ = (sub == MFAudioFormat_Float);
     ComPtr<IMFMediaTypeHandler> handler;
     if (FAILED(streamSink_->GetMediaTypeHandler(handler.put()))) return false;
     if (FAILED(handler->SetCurrentMediaType(actual.get()))) return false;
+
+    // Started after the video has been playing (the user un-muted): line the audio reader up with
+    // the presentation clock, otherwise it replays the file from 0 under a picture that is at 3:12.
+    if (startHns > 0) {
+      PROPVARIANT v;
+      PropVariantInit(&v);
+      v.vt = VT_I8;
+      v.hVal.QuadPart = startHns;
+      reader_->SetCurrentPosition(GUID_NULL, v);
+      PropVariantClear(&v);
+    }
 
     if (FAILED(sink_->SetPresentationClock(clock_))) return false;
     SetVolume(muted, volume);
@@ -183,17 +196,28 @@ class AudioFeeder {
     gain_.store(muted ? 0.0f : (float)std::clamp(volume, 0.0, 1.0));
   }
 
-  // 16-bit PCM only; anything else is passed through untouched (no resampling, no format rewrite).
-  static void ApplyGain(IMFSample* s, float g) {
+  // Handles the formats a source reader actually hands out: 16-bit PCM, 32-bit float and 32-bit
+  // integer. Only scaling 16-bit meant the slider did nothing on files the decoder output as float.
+  void ApplyGain(IMFSample* s, float g) const {
     if (!s || g >= 0.999f) return;
     ComPtr<IMFMediaBuffer> buf;
     if (FAILED(s->ConvertToContiguousBuffer(buf.put())) || !buf) return;
     BYTE* p = nullptr;
     DWORD len = 0;
     if (FAILED(buf->Lock(&p, nullptr, &len)) || !p) return;
-    auto* s16 = reinterpret_cast<int16_t*>(p);
-    const DWORD n = len / 2;
-    for (DWORD i = 0; i < n; ++i) s16[i] = (int16_t)(s16[i] * g);
+    if (bitsPerSample_ == 16) {
+      auto* v = reinterpret_cast<int16_t*>(p);
+      const DWORD n = len / 2;
+      for (DWORD i = 0; i < n; ++i) v[i] = (int16_t)(v[i] * g);
+    } else if (bitsPerSample_ == 32 && floatFormat_) {
+      auto* v = reinterpret_cast<float*>(p);
+      const DWORD n = len / 4;
+      for (DWORD i = 0; i < n; ++i) v[i] *= g;
+    } else if (bitsPerSample_ == 32) {
+      auto* v = reinterpret_cast<int32_t*>(p);
+      const DWORD n = len / 4;
+      for (DWORD i = 0; i < n; ++i) v[i] = (int32_t)(v[i] * g);
+    }
     buf->Unlock();
   }
 
@@ -244,7 +268,7 @@ class AudioFeeder {
         WaitForSingleObject(stop_, 2);
         continue;
       }
-      if (bitsPerSample_ == 16) ApplyGain(sample.get(), gain_.load());
+      if (bitsPerSample_ == 16 || bitsPerSample_ == 32) ApplyGain(sample.get(), gain_.load());
       // The audio sink accepts one sample at a time; when its queue is full it returns
       // MF_E_NOTACCEPTING. Retrying with a short wait keeps us paced by the device instead of
       // decoding the whole track into memory (and burning a core) at start-up.
@@ -262,6 +286,7 @@ class AudioFeeder {
   ComPtr<IMFStreamSink> streamSink_;
   std::atomic<float> gain_{1.0f};
   UINT32 bitsPerSample_ = 16;
+  bool floatFormat_ = false;
   ComPtr<IMFSourceReader> reader_;
   IMFPresentationClock* clock_ = nullptr;
   HANDLE stop_ = nullptr;
@@ -285,9 +310,15 @@ VideoPlayer::~VideoPlayer() {
 }
 
 bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeight, bool hwAllowed,
-                       bool wantAudio, bool muted, double volume, std::string* err) {
+                       bool wantAudio, bool muted, double volume, double rate, std::string* err) {
   Close();
   d3d_ = &d3d;
+  path_ = path;
+  wantAudio_ = wantAudio;
+  muted_ = muted;
+  volume_ = volume;
+  rate_ = rate > 0.0 ? rate : 1.0;
+  audioFailed_ = false;
   targetHeightCap_ = targetHeight;
   if (!EnsureMfStartup()) {
     if (err) *err = "Media Foundation 不可用";
@@ -447,11 +478,15 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
     outH_ = inH_;
   }
 
-  if (wantAudio) {
+  if (wantAudio && std::fabs(rate_ - 1.0) < 0.001) {
     audio_ = std::make_unique<AudioFeeder>();
     std::string aerr;
-    audioOn_ = audio_->Start(path, clock_.get(), muted, volume, &aerr);
-    if (!audioOn_) LOGW("audio disabled: %s", aerr.c_str());
+    audioOn_ = audio_->Start(path_, clock_.get(), muted, volume, 0, &aerr);
+    if (!audioOn_) {
+      LOGW("audio disabled: %s", aerr.c_str());
+      audio_.reset();
+      audioFailed_ = true;
+    }
   }
   LOGI("video open: %s hw=%d in=%ux%u out=%ux%u audio=%d", Narrow(FileNameOf(path)).c_str(),
        hw_ ? 1 : 0, inW_, inH_, outW_, outH_, audioOn_ ? 1 : 0);
@@ -602,7 +637,52 @@ void VideoPlayer::WaitFrame(LONGLONG tsHns, double rate) const {
 }
 
 void VideoPlayer::SetAudio(bool muted, double volume) {
-  if (audio_) audio_->SetVolume(muted, volume);
+  muted_ = muted;
+  volume_ = std::clamp(volume, 0.0, 1.0);
+  if (!audio_) {
+    // Opened muted: the audio pipeline was skipped on purpose. Turning mute off has to build it
+    // now, at the position the picture is at (unmuting is itself the request for audio).
+    if (!muted_) {
+      wantAudio_ = true;
+      if (std::fabs(rate_ - 1.0) < 0.001) EnsureAudio();
+    }
+    return;
+  }
+  audio_->SetVolume(muted_ || std::fabs(rate_ - 1.0) > 0.001, volume_);
+}
+
+void VideoPlayer::SetRate(double rate) {
+  if (rate <= 0.0) rate = 1.0;
+  if (std::fabs(rate - rate_) < 0.001) return;
+  rate_ = rate;
+  const bool neutral = std::fabs(rate_ - 1.0) < 0.001;
+  if (!neutral) {
+    // The audio sink plays at 1x only; leaving it running under a 2x picture drifts into noise.
+    if (audio_) {
+      audio_->Stop();
+      audio_.reset();
+    }
+    audioOn_ = false;
+  } else if (wantAudio_ && !muted_ && !audio_) {
+    EnsureAudio();
+  }
+}
+
+void VideoPlayer::EnsureAudio() {
+  if (audio_ || !wantAudio_ || !clock_ || audioFailed_) return;
+  if (std::fabs(rate_ - 1.0) >= 0.001) return;  // audio cannot follow a non-1x picture
+  audio_ = std::make_unique<AudioFeeder>();
+  LONGLONG pos = 0;
+  clock_->GetTime(&pos);
+  std::string aerr;
+  audioOn_ = audio_->Start(path_, clock_.get(), muted_, volume_, pos > 0 ? pos : 0, &aerr);
+  if (!audioOn_) {
+    // Remember the failure: SetAudio() runs on every config patch (11 Hz during a slider drag) and
+    // retrying a failed device open that often would stall the render thread.
+    LOGW("audio enable failed: %s", aerr.c_str());
+    audio_.reset();
+    audioFailed_ = true;
+  }
 }
 
 void VideoPlayer::Close() {

@@ -252,13 +252,18 @@ void IpcServer::Send(int sessionId, const std::string& frame) {
   SetEvent(s->writeEvent);
 }
 
-void IpcServer::Broadcast(const std::string& frame) {
+void IpcServer::Broadcast(const std::string& frame) { BroadcastExcept(-1, frame); }
+
+void IpcServer::BroadcastExcept(int skipSessionId, const std::string& frame) {
   std::map<int, std::shared_ptr<Session>> copy;
   {
     std::lock_guard<std::mutex> lk(mu_);
     copy = sessions_;
   }
-  for (auto& kv : copy) Send(kv.first, frame);
+  for (auto& kv : copy) {
+    if (kv.first == skipSessionId) continue;
+    Send(kv.first, frame);
+  }
 }
 
 int IpcServer::sessionCount() const {

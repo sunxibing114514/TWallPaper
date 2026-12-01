@@ -13,6 +13,7 @@
 #include "common/ipc.h"
 #include "common/log.h"
 #include "common/util.h"
+#include "common/window_msg.h"
 #include "common/win_version.h"
 
 #pragma comment(lib, "dwmapi.lib")
@@ -22,7 +23,7 @@
 namespace tw {
 namespace {
 
-constexpr wchar_t kClass[] = L"TWallPaperSettings";
+constexpr const wchar_t* kClass = kSettingsClass;
 constexpr UINT WM_APP_IPC = WM_APP + 60;
 constexpr UINT WM_APP_THUMB = WM_APP + 61;  // worker -> UI: decoded thumbnail pixels are ready
 constexpr UINT_PTR kAnimTimer = 1;
@@ -276,7 +277,37 @@ void App::KickAnimation() {
 void App::Toast(const std::wstring& text) {
   pendingToast_ = text;
   toastUntil_ = GetTickCount64() + 2600;
+  // Arm the snackbar once here. Re-arming it from Paint() on every frame kept pushing its expiry
+  // forward, so a toast outlived `toastUntil_` by another 2.6 s.
+  ui_.snackbar(text);
   KickAnimation();
+}
+
+void App::BringToFront() {
+  if (!hwnd_) return;
+  if (IsIconic(hwnd_))
+    ShowWindow(hwnd_, SW_RESTORE);
+  else
+    ShowWindow(hwnd_, SW_SHOW);
+  SetForegroundWindow(hwnd_);
+  // A background process cannot always steal the foreground; flashing the taskbar button is the
+  // documented fallback so the click never looks like it did nothing.
+  if (GetForegroundWindow() != hwnd_) {
+    FLASHWINFO fi{};
+    fi.cbSize = sizeof(fi);
+    fi.hwnd = hwnd_;
+    fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG;
+    fi.uCount = 3;
+    FlashWindowEx(&fi);
+  }
+  KickAnimation();
+}
+
+void App::ConsumeInput() {
+  input_.pressed = false;
+  input_.released = false;
+  input_.key = 0;
+  input_.wheel = 0;
 }
 
 namespace {
@@ -434,15 +465,22 @@ void App::DrawRail(Ui& ui, float w, float h) {
   ui.text({20, 18, w - 16, 52}, L"TWallPaper", 17, pal_.onSurface);
   ui.text({20, 46, w - 16, 68}, L"动态壁纸", 11, pal_.onSurfaceVariant);
 
-  float y = 78;
+  // The rail holds nine entries plus the connection chip. On a short window (1366x768 at 150% has
+  // ~480 logical pixels of height) a fixed 46px row pushed the last entries under the chip, so the
+  // step shrinks with the available height instead of overlapping.
+  const float navTop = 78.0f;
+  const float navSpace = std::max(120.0f, h - navTop - 68.0f);
+  const float step = std::clamp(navSpace / (float)kPageCount, 30.0f, 48.0f);
+  const float itemH = step - 2.0f;
+  float y = navTop;
   for (int i = 0; i < kPageCount; ++i) {
-    Rect r{12, y, w - 12, y + 46};
+    Rect r{12, y, w - 12, y + itemH};
     bool sel = (i == page_);
-    if (sel) ui.fill(r, 23, pal_.secondaryContainer);
+    if (sel) ui.fill(r, itemH * 0.5f, pal_.secondaryContainer);
     int id = 9000 + i;
     bool hit = ui.rowButton(id, r);
     if (sel) {
-      ui.fill({r.l, r.t, r.l + 3, r.b}, 2, pal_.primary);
+      ui.fill({r.l, r.t + 6, r.l + 3, r.b - 6}, 2, pal_.primary);
     }
     ui.text({r.l + 18, r.t, r.l + 44, r.b}, kNavGlyphs[i], 14,
             sel ? pal_.onSecondaryContainer : pal_.onSurfaceVariant, 1);
@@ -452,8 +490,7 @@ void App::DrawRail(Ui& ui, float w, float h) {
       page_ = i;
       scroll_ = 0;
     }
-    y += 48;
-    if (i == kPagePlayback || i == kPageBehavior) y += 8;
+    y += step;
   }
 
   // Connection chip at the bottom.
@@ -480,6 +517,9 @@ void App::Paint() {
   // 显卡驱动重置 / 远程桌面切换会丢掉 D2D 目标：这里重建一次，避免窗口永久空白。
   if (!rt_) EnsureTarget(rc);
   if (!rt_) {
+    // Still consume the one-shot input flags, otherwise a click queued while the target was gone
+    // is replayed into the first frame that does paint.
+    ConsumeInput();
     EndPaint(hwnd_, &ps);
     return;
   }
@@ -498,8 +538,8 @@ void App::Paint() {
   // begin() binds the target (and drops the brush if the target changed), so it must come before
   // anything that draws — including the background fill.
   ui_.begin(rt_.get(), pal_, input_, dt, scale_);
+  ConsumeInput();  // ui_ owns a snapshot; the pending flags must not leak into the next frame
   ui_.fill({0, 0, size.width, size.height}, 0, pal_.surface);
-  if (!pendingToast_.empty()) ui_.snackbar(pendingToast_);
   DrawRail(ui_, kRailW, size.height);
 
   const float contentX = kRailW + kPad;
@@ -521,7 +561,7 @@ void App::Paint() {
   // Scrollable content area. Clip once to the view rectangle (both axes) so nothing draws over the
   // top bar or below the client area; the horizontal left edge excludes the nav rail.
   const float viewTop = top + 8;
-  const float viewH = size.height - viewTop - 8;
+  const float viewH = std::max(40.0f, size.height - viewTop - 8);
   ui_.pushClip({contentX - 4, viewTop, size.width, size.height - 4});
   state_.viewTop = viewTop;
   state_.viewBottom = size.height - 8;
@@ -558,11 +598,6 @@ void App::Paint() {
     targetRetries_ = 0;
   }
   EndPaint(hwnd_, &ps);
-
-  input_.pressed = false;
-  input_.released = false;
-  input_.key = 0;
-  input_.wheel = 0;
 
   bool idle = (GetTickCount64() - lastInput_) > 700 && pendingToast_.empty();
   if (idle && animating_) {
@@ -792,7 +827,8 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             OnEvent(jmsg);
           } else if (type == "perf") {
             state_.snapshot["perf"] = jmsg["payload"];
-            if (page_ == kPagePerformance) InvalidateRect(h, nullptr, FALSE);
+            if (page_ == kPagePerformance || page_ == kPagePlayback)
+              InvalidateRect(h, nullptr, FALSE);
           } else if (type == "ack") {
             if (!jmsg["payload"]["ok"].AsBool(true)) {
               Toast(L"操作失败");
@@ -817,14 +853,28 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_THUMB:
       OnThumbsDecoded();
       return 0;
+    case kMsgShowSettings:
+      BringToFront();
+      return 0;
     case WM_ERASEBKGND:
       return 1;
     case WM_PAINT:
       Paint();
       return 0;
+    case WM_NCACTIVATE:
+      // Keep the frameless window from looking "inactive" (DefWindowProc would draw a grey frame).
+      return TRUE;
     case WM_SIZE: {
       if (rt_ && FAILED(rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp))))) rt_.reset();
       KickAnimation();
+      return 0;
+    }
+    case WM_GETMINMAXINFO: {
+      // Below ~720x520 the rail and the content column cannot both fit; nothing is reachable in a
+      // window squeezed smaller than that.
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+      mmi->ptMinTrackSize.x = (LONG)(760 * scale_);
+      mmi->ptMinTrackSize.y = (LONG)(520 * scale_);
       return 0;
     }
     case WM_DPICHANGED: {
@@ -846,10 +896,23 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       input_.x = (float)GET_X_LPARAM(lp) / scale_;
       input_.y = (float)GET_Y_LPARAM(lp) / scale_;
       lastInput_ = GetTickCount64();
+      // Ask for the leave notification once per hover, otherwise the highlight of the last hovered
+      // control survives after the pointer left the window.
+      TRACKMOUSEEVENT tme{};
+      tme.cbSize = sizeof(tme);
+      tme.dwFlags = TME_LEAVE;
+      tme.hwndTrack = h;
+      TrackMouseEvent(&tme);
       InvalidateRect(h, nullptr, FALSE);
       return 0;
     }
+    case WM_MOUSELEAVE:
+      // Park the pointer far outside every rect so nothing stays hovered/armed.
+      input_.x = input_.y = -1.0e6f;
+      InvalidateRect(h, nullptr, FALSE);
+      return 0;
     case WM_LBUTTONDOWN:
+      SetFocus(h);  // keyboard (Tab/arrows) only works for the focused window
       SetCapture(h);
       input_.down = true;
       input_.pressed = true;
@@ -858,20 +921,39 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       KickAnimation();
       return 0;
     case WM_LBUTTONUP:
-      ReleaseCapture();
+      // Flags first: ReleaseCapture() delivers WM_CAPTURECHANGED synchronously, and a handler that
+      // treated it as a lost capture would cancel the click we are about to report.
       input_.down = false;
       input_.released = true;
       input_.x = (float)GET_X_LPARAM(lp) / scale_;
       input_.y = (float)GET_Y_LPARAM(lp) / scale_;
+      ReleaseCapture();
       FlushPatches();  // commit the final slider value immediately
       KickAnimation();
       return 0;
+    case WM_CAPTURECHANGED:
+      // Alt-tab, a UAC prompt or a shell menu stole the capture: without this the UI keeps
+      // believing the button is held and every slider follows the stale cursor.
+      if (input_.down) {
+        input_.down = false;
+        input_.pressed = false;
+        input_.released = false;
+        ui_.cancelInteraction();
+        InvalidateRect(h, nullptr, FALSE);
+      }
+      return 0;
     case WM_MOUSEWHEEL: {
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(h, &pt);
+      RECT crc{};
+      GetClientRect(h, &crc);
+      // Only scroll when the pointer is over the content column: over the rail the wheel used to
+      // move the page invisibly, which felt like the wrong thing reacting.
+      if (pt.x < (LONG)((kRailW + kPad * 0.5f) * scale_) || pt.y < (LONG)((kTopH + 8) * scale_))
+        return 0;
       int delta = GET_WHEEL_DELTA_WPARAM(wp);
       // One notch scrolls ~10% of the view (a comfortable page), so long pages move without
       // needing a dozen wheel events; clamp so a single fling cannot jump past the end.
-      RECT crc{};
-      GetClientRect(h, &crc);
       const float view = (crc.bottom - crc.top) / scale_ - (kTopH + 16);
       const float step = std::max(40.0f, view * 0.1f);
       scroll_ -= (delta > 0 ? step : -step);
@@ -913,14 +995,12 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(h, &pt);
         RECT rc{};
         GetClientRect(h, &rc);
-        // The top band drags the window, but never over the content column or the window buttons:
-        // the buttons sit in the right ~110px, and the content starts at (rail + pad).
         // pt is in physical pixels; the band is described in logical units.
         const float lx = (float)pt.x / scale_, ly = (float)pt.y / scale_;
         const float widthLogical = (float)rc.right / scale_;
-        const float contentLeft = kRailW + kPad;
         const float buttonLeft = widthLogical - 110.0f;
-        if (ly < kTopH && lx < buttonLeft && lx < contentLeft) return HTCAPTION;
+        // Drag from anywhere in the top band (stop short of the window buttons).
+        if (ly < kTopH && lx < buttonLeft) return HTCAPTION;
       }
       return hit;
     }

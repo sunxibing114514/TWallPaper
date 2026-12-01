@@ -58,6 +58,8 @@ class HostApp {
   void HandleIpc(int sessionId, const Json& msg);
   void HandleCommand(int sessionId, const std::string& name, const Json& args);
   void SaveConfig();
+  // Coalesces the burst of writes a slider drag produces (one fsync + rename per 90 ms otherwise).
+  void ScheduleSave();
   void PostEvent(std::function<void()> fn);
   void ImportFiles(const std::string& folderId, const std::vector<std::string>& utf8Files,
                    const std::string& mode, const std::string& conflict);
@@ -87,6 +89,7 @@ class HostApp {
   std::string currentId_;
   UINT_PTR rotationTimer_ = 0;
   UINT_PTR perfTimer_ = 0;
+  UINT_PTR saveTimer_ = 0;
   int healthRetries_ = 0;  // 连续「父窗口丢失」次数，超限就停手，避免每 3 秒重建一次窗口
   int lastSessionId_ = 0;
   bool appliedEnabled_ = false;      // last value pushed to the engine

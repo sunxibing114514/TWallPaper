@@ -27,6 +27,9 @@ class IpcServer {
   void Stop();
   void Send(int sessionId, const std::string& frame);
   void Broadcast(const std::string& frame);
+  // Same as Broadcast() but leaves one session out. The settings process already applied the edit
+  // optimistically, so echoing its own patch back only costs a full config reparse per slider tick.
+  void BroadcastExcept(int skipSessionId, const std::string& frame);
   int sessionCount() const;
 
  private:

@@ -181,8 +181,10 @@ void WallWindow::Destroy() {
   bb_.reset();
   swap_.reset();
   if (hwnd_) {
-    // Detach from the shell first so DestroyWindow cannot leave a child entry behind in WorkerW.
-    if (GetParent(hwnd_)) SetParent(hwnd_, nullptr);
+    // Hide before destroying: SetParent(hwnd, nullptr) turns the child back into a top-level
+    // WS_VISIBLE popup, which flashes a full-screen window for a frame on every remount. Destroying
+    // a child directly also removes it from WorkerW/Progman, so the detach step is not needed.
+    ShowWindow(hwnd_, SW_HIDE);
     DestroyWindow(hwnd_);
     hwnd_ = nullptr;
   }

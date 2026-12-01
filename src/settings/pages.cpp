@@ -23,6 +23,15 @@ int IndexOf(const std::string& v, const char* const* values, int n) {
   return 0;
 }
 
+// Widget ids must not depend on how many cards happen to be drawn this frame. The media grid culls
+// off-screen items, so a running counter gave the same switch a different id after every scroll —
+// a press that spanned a scroll could then be released over a different control. Derived from the
+// item id instead, in a band that cannot collide with the per-page sequence (which stays < 10000).
+int StableId(const char* tag, const std::string& key) {
+  const uint64_t h = Fnv1a64(key) ^ (Fnv1a64(tag) * 1099511628211ull);
+  return (int)(h % 900000000ull) + 100000000;
+}
+
 struct Pager {
   Ui& ui;
   const Palette& pal;
@@ -162,7 +171,9 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
     Rect card{x, p.y, x + w, p.y + 104};
     ui.card(card);
     std::wstring path = Utf8ToWide(f.path);
-    ui.text({card.l + 16, card.t + 12, card.r - 200, card.t + 38}, path, 14, pal.onSurface);
+    // Folder paths are user data of arbitrary length; a hard clip cut them mid-glyph.
+    ui.text({card.l + 16, card.t + 12, card.r - 200, card.t + 38},
+            ui.ellipsize(path, 14, card.w() - 216), 14, pal.onSurface);
     const Json* fs = FolderStatusOf(st, f.id);
     int items = fs ? (*fs)["items"].AsInt(0) : 0;
     std::string state = fs ? (*fs)["state"].AsString("ok") : "ok";
@@ -170,12 +181,13 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
     if (state == "missing") sub += L" · 文件夹缺失";
     if (state == "unreachable") sub += L" · 不可访问";
     if (!f.watchEnabled) sub += L" · 未监视";
-    ui.text({card.l + 16, card.t + 40, card.r - 200, card.t + 62}, sub, 12,
+    ui.text({card.l + 16, card.t + 40, card.r - 200, card.t + 62},
+            ui.ellipsize(sub, 12, card.w() - 216), 12,
             state == "ok" ? pal.onSurfaceVariant : pal.error);
 
     bool en = f.enabled;
     Rect tgl{card.r - 84, card.t + 16, card.r - 16, card.t + 52};
-    if (ui.toggle(p.id(), tgl, en))
+    if (ui.toggle(StableId("folder", f.id), tgl, en))
       act.patch(MakePatch({"folders", f.id, "enabled"}, Json(en)));
 
     Rect btn1{card.l + 16, card.t + 68, card.l + 100, card.t + 96};
@@ -231,23 +243,55 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
     return p.y - y;
   }
 
-  std::vector<Json> items;
-  if (const auto* arr = st.snapshot["items"].arrayPtr()) {
-    for (const auto& it : *arr)
-      if (it["folderId"].AsString() == fc->id) items.push_back(it);
-  }
-
   const float cell = 150, gap = 12;
   int cols = std::max(1, (int)((w + gap) / (cell + gap)));
   float cx = x, cy = p.y;
   int col = 0;
+  int shown = 0;
   const bool cull = st.HasView();
-  for (const auto& it : items) {
-    Rect r{cx, cy, cx + cell, cy + cell + 46};
-    // Skip the work for cards that are scrolled out of sight (a folder can hold thousands of items,
-    // and Paint() used to build every single card on every mouse move).
-    const bool visible = !cull || (r.b > st.viewTop - 120 && r.t < st.viewBottom + 120);
-    if (!visible) {
+  // Iterate the snapshot array in place. Copying every matching item into a vector first made a
+  // 5000-item library allocate 5000 Json trees on every single frame (every mouse move).
+  const auto* allItems = st.snapshot["items"].arrayPtr();
+  if (allItems) {
+    for (const auto& it : *allItems) {
+      if (it["folderId"].AsString() != fc->id) continue;
+      ++shown;
+      Rect r{cx, cy, cx + cell, cy + cell + 46};
+      // Skip the work for cards that are scrolled out of sight.
+      const bool visible = !cull || (r.b > st.viewTop - 120 && r.t < st.viewBottom + 120);
+      if (!visible) {
+        ++col;
+        if (col >= cols) {
+          col = 0;
+          cx = x;
+          cy += cell + 46 + gap;
+        } else {
+          cx += cell + gap;
+        }
+        continue;
+      }
+      ui.card(r, false);
+      std::wstring name = Utf8ToWide(it["name"].AsString());
+      std::wstring thumbPath = Utf8ToWide(it["thumb"].AsString());
+      ID2D1Bitmap* bmp = (st.thumb && !thumbPath.empty()) ? st.thumb(thumbPath) : nullptr;
+      Rect image{r.l + 8, r.t + 8, r.r - 8, r.t + cell - 8};
+      if (bmp) {
+        ui.drawBitmap(bmp, image);
+      } else {
+        ui.fill(image, 8, pal.surfaceContainerHigh);
+        ui.text(image, it["isVideo"].AsBool() ? L"▶" : L"图", 26, pal.onSurfaceVariant, 1);
+      }
+      if (it["missing"].AsBool()) {
+        ui.fill(image, 8, pal.error, 0.35f);
+        ui.text(image, L"缺失", 13, pal.onError, 1);
+      }
+      std::wstring label = ui.ellipsize(name, 12, cell - 16);
+      ui.text({r.l + 8, r.t + cell - 8, r.r - 8, r.t + cell + 14}, label, 12, pal.onSurface);
+      bool en = it["enabled"].AsBool(true);
+      Rect tgl{r.l + 8, r.t + cell + 12, r.r - 8, r.t + cell + 46};
+      if (ui.toggle(StableId("item", it["id"].AsString()), tgl, en))
+        act.patch(MakePatch({"items", it["id"].AsString(), "enabled"}, Json(en)));
+
       ++col;
       if (col >= cols) {
         col = 0;
@@ -256,46 +300,18 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
       } else {
         cx += cell + gap;
       }
-      continue;
-    }
-    ui.card(r, false);
-    std::wstring name = Utf8ToWide(it["name"].AsString());
-    std::wstring thumbPath = Utf8ToWide(it["thumb"].AsString());
-    ID2D1Bitmap* bmp = (st.thumb && !thumbPath.empty()) ? st.thumb(thumbPath) : nullptr;
-    Rect image{r.l + 8, r.t + 8, r.r - 8, r.t + cell - 8};
-    if (bmp) {
-      ui.drawBitmap(bmp, image);
-    } else {
-      ui.fill(image, 8, pal.surfaceContainerHigh);
-      ui.text(image, it["isVideo"].AsBool() ? L"▶" : L"图", 26, pal.onSurfaceVariant, 1);
-    }
-    if (it["missing"].AsBool()) {
-      ui.fill(image, 8, pal.error, 0.35f);
-      ui.text(image, L"缺失", 13, pal.onError, 1);
-    }
-    std::wstring label = name.size() > 18 ? name.substr(0, 16) + L"…" : name;
-    ui.text({r.l + 8, r.t + cell - 4, r.r - 8, r.t + cell + 18}, label, 12, pal.onSurface);
-    bool en = it["enabled"].AsBool(true);
-    Rect tgl{r.l + 8, r.t + cell + 20, r.r - 8, r.t + cell + 44};
-    if (ui.toggle(p.id(), tgl, en))
-      act.patch(MakePatch({"items", it["id"].AsString(), "enabled"}, Json(en)));
-
-    ++col;
-    if (col >= cols) {
-      col = 0;
-      cx = x;
-      cy += cell + 46 + gap;
-    } else {
-      cx += cell + gap;
     }
   }
-  if (items.empty()) {
+  if (shown == 0) {
     ui.text({x, cy, x + w, cy + 40}, L"该文件夹内没有可用的图片或视频。", 13, pal.onSurfaceVariant);
     cy += 44;
   } else if (col != 0) {
     cy += cell + 46 + gap;  // finish the last partial row
   }
   p.y = cy + 8;
+  // The controls below the grid must keep the same ids whether or not cards were culled, otherwise
+  // hover/focus and an in-flight press jump to a different control after a scroll.
+  p.idc = page * 1000 + 600;
 
   p.section(L"文件夹级覆盖");
   int fitSel = 0;
@@ -404,6 +420,19 @@ float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
     act.patch(MakePatch({"playback", "volume"}, Json((double)vv)));
   }
   p.y += 48;
+
+  // Playback speed. Applied live to the frame clock; the audio sink cannot time-stretch, so it is
+  // suspended while the picture runs at anything other than 1x (stated in the note below).
+  float rate = (float)st.cfg.playback.playbackRate;
+  ui.text({x, p.y, x + w, p.y + 20}, FormatW(L"播放速度 %.2f×", rate), 13, pal.onSurface);
+  p.y += 22;
+  float rr = rate;
+  if (ui.slider(p.id(), {x, p.y, x + w, p.y + 40}, rr, 0.25f, 2.0f, L"×")) {
+    rr = std::round(rr * 20.0f) / 20.0f;  // 0.05 steps
+    act.patch(MakePatch({"playback", "playbackRate"}, Json((double)rr)));
+  }
+  p.y += 46;
+  p.note(L"音量与速度即时生效；速度不等于 1× 时音频暂停（音频渲染器不支持变速不变调）。");
 
   int q = IndexOf(st.cfg.playback.qualityCap, kQualityValues, 6);
   std::vector<std::wstring> qLabels(std::begin(kQualityLabels), std::end(kQualityLabels));
@@ -581,7 +610,8 @@ float PerformancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& ac
   for (const auto& r : rows) {
     Rect row{x, p.y, x + w, p.y + 40};
     ui.text({row.l, row.t, row.l + w * 0.45f, row.b}, r.k, 13, pal.onSurfaceVariant);
-    ui.text({row.l + w * 0.45f, row.t, row.r, row.b}, r.v, 13, pal.onSurface, 2);
+    ui.text({row.l + w * 0.45f, row.t, row.r, row.b}, ui.ellipsize(r.v, 13, w * 0.55f), 13,
+            pal.onSurface, 2);
     ui.fill({row.l, row.b - 1, row.r, row.b}, 0, pal.outlineVariant, 0.6f);
     p.y += 40;
   }
@@ -609,7 +639,8 @@ float AboutPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, flo
   for (auto& r : rows) {
     Rect row{x, p.y, x + w, p.y + 38};
     ui.text({row.l, row.t, row.l + w * 0.4f, row.b}, r.first, 13, pal.onSurfaceVariant);
-    ui.text({row.l + w * 0.4f, row.t, row.r, row.b}, r.second, 13, pal.onSurface, 2);
+    ui.text({row.l + w * 0.4f, row.t, row.r, row.b}, ui.ellipsize(r.second, 13, w * 0.6f), 13,
+            pal.onSurface, 2);
     p.y += 38;
   }
   p.gap(10);

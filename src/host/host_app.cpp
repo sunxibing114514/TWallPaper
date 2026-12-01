@@ -12,6 +12,7 @@
 #include "common/log.h"
 #include "common/paths.h"
 #include "common/util.h"
+#include "common/window_msg.h"
 #include "common/win_version.h"
 
 namespace tw {
@@ -22,6 +23,7 @@ constexpr UINT WM_APP_RUN = WM_APP + 1;
 constexpr UINT_PTR kRotationTimerId = 1;
 constexpr UINT_PTR kPerfTimerId = 2;
 constexpr UINT_PTR kHealthTimerId = 3;  // 3 秒一次：确认壁纸窗口还挂在真正的桌面宿主下面
+constexpr UINT_PTR kSaveTimerId = 4;    // 配置写盘合并：拖动滑块时不每帧 fsync
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"TWallPaper";
 
@@ -209,10 +211,17 @@ void HostApp::Shutdown() {
   if (shuttingDown_) return;
   shuttingDown_ = true;
   StopWatching();
+  if (saveTimer_) {
+    // A drag was still being coalesced: write it out before the process goes away.
+    std::string err;
+    if (!cfg_.Save(&err)) LOGW("final config save failed: %s", err.c_str());
+    saveTimer_ = 0;
+  }
   if (hwnd_) {
     if (rotationTimer_) KillTimer(hwnd_, kRotationTimerId);
     if (perfTimer_) KillTimer(hwnd_, (UINT_PTR)kPerfTimerId);
     KillTimer(hwnd_, kHealthTimerId);
+    KillTimer(hwnd_, kSaveTimerId);
   }
   rotationTimer_ = 0;
   perfTimer_ = 0;
@@ -487,6 +496,16 @@ void HostApp::UpdateTrayState() {
 }
 
 void HostApp::OpenSettings() {
+  // Reuse a window that is already open: spawning a second process for every tray click is what
+  // produced several identical settings windows in the taskbar (and several panels stitched to the
+  // same Host). The new process itself is single-instance too, but not creating it at all is
+  // cheaper and cannot race with the window still being created.
+  if (HWND existing = FindWindowW(kSettingsClass, nullptr)) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(existing, &pid);
+    if (pid) AllowSetForegroundWindow(pid);
+    if (PostMessageW(existing, kMsgShowSettings, 0, 0)) return;
+  }
   std::wstring exe = SettingsExePath();
   if (!FileExists(exe)) {
     MessageBoxW(nullptr, L"未找到 TWallPaper.Settings.exe（应与 Host 在同一目录）。",
@@ -618,8 +637,17 @@ void HostApp::BroadcastEvent(const char* kind, const Json& data) {
 }
 
 void HostApp::SaveConfig() {
+  if (saveTimer_) {
+    KillTimer(hwnd_, kSaveTimerId);
+    saveTimer_ = 0;
+  }
   std::string err;
   if (!cfg_.Save(&err)) LOGE("config save failed: %s", err.c_str());
+}
+
+void HostApp::ScheduleSave() {
+  if (saveTimer_ || !hwnd_) return;
+  saveTimer_ = SetTimer(hwnd_, kSaveTimerId, 600, nullptr);
 }
 
 void HostApp::PostEvent(std::function<void()> fn) {
@@ -807,7 +835,7 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
       return;
     }
     const Config snap = cfg_.GetSnapshot();
-    SaveConfig();
+    ScheduleSave();
     // Only redo the expensive work for the fields that actually changed. A slider drag sends a
     // patch per mouse move; rebuilding watchers and restarting the decoder for each one is what
     // made the panel feel like it was fighting the Host.
@@ -833,8 +861,10 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
     // config for scalar edits and reserve full snapshots for changes that alter the item list.
     if (structural) {
       BroadcastSnapshot();
-    } else if (ipc_ && ipc_->sessionCount() > 0) {
-      ipc_->Broadcast(IpcMake("config", snap.ToJson()));
+    } else if (ipc_ && ipc_->sessionCount() > 1) {
+      // Skip the sender: it applied the patch locally already, and re-parsing the whole config on
+      // every mouse move is what made dragging a slider feel heavy.
+      ipc_->BroadcastExcept(sid, IpcMake("config", snap.ToJson()));
     }
     ipc_->Send(sid, IpcMake("ack", Json(true)));
     return;
@@ -892,6 +922,12 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           KillTimer(h, (UINT_PTR)kPerfTimerId);
           perfTimer_ = 0;
         }
+        return 0;
+      }
+      if (wp == kSaveTimerId) {
+        saveTimer_ = 0;
+        std::string err;
+        if (!cfg_.Save(&err)) LOGE("config save failed: %s", err.c_str());
         return 0;
       }
       break;

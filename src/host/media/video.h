@@ -34,7 +34,7 @@ class VideoPlayer {
   ~VideoPlayer();
 
   bool Open(D3dDevice& d3d, const std::wstring& path, int targetHeight, bool hwAllowed,
-            bool wantAudio, bool muted, double volume, std::string* err);
+            bool wantAudio, bool muted, double volume, double rate, std::string* err);
   void Close();
 
   // Decodes the next frame (blocking). Texture/SRV are owned by the player and valid until
@@ -48,13 +48,19 @@ class VideoPlayer {
   bool hardware() const { return hw_; }
   bool protectedContent() const { return protectedSeen_; }
   bool hasAudio() const { return audioOn_; }
+  // Live audio controls. Called from the render thread whenever the config changes; the audio
+  // feeder is started lazily (and seeked to the current clock) if it was skipped while muted.
   void SetAudio(bool muted, double volume);
+  // Playback rate for the frame clock. The audio sink cannot time-stretch, so a rate other than
+  // 1x suspends audio instead of letting it drift out of sync.
+  void SetRate(double rate);
   UINT width() const { return outW_; }
   UINT height() const { return outH_; }
 
  private:
   HRESULT EnsureProcessor(UINT inW, UINT inH, DXGI_FORMAT inFmt);
   HRESULT BlitToTarget(ID3D11Texture2D* src);
+  void EnsureAudio();
 
   D3dDevice* d3d_ = nullptr;
   ComPtr<IMFSourceReader> reader_;
@@ -75,7 +81,12 @@ class VideoPlayer {
   bool hw_ = false;
   bool protectedSeen_ = false;
   bool audioOn_ = false;
+  bool audioFailed_ = false;  // the sink refused; do not retry on every config tick
   bool eos_ = false;
+  std::wstring path_;       // kept so audio can be started after the fact
+  bool wantAudio_ = false;
+  bool muted_ = true;
+  double volume_ = 0.0;
   int targetHeightCap_ = 0;
   double rate_ = 1.0;
 };

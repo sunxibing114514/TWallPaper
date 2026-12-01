@@ -58,6 +58,8 @@ class App {
   void OnDrop(HDROP drop);
   void RequestClose();
   void KickAnimation();
+  void BringToFront();  // an existing window is re-activated instead of spawning a duplicate
+  void ConsumeInput();  // one-shot mouse flags are cleared exactly once per paint
 
   HWND hwnd_ = nullptr;
   HINSTANCE inst_ = nullptr;

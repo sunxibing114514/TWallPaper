@@ -6,6 +6,7 @@
 
 #include "app.h"
 #include "common/log.h"
+#include "common/window_msg.h"
 #include "common/win_version.h"
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
@@ -28,14 +29,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   // 否则用户会看到两个一模一样的设置界面，还都连着同一个 Host。
   HANDLE one = CreateMutexW(nullptr, TRUE, L"Local\\TWallPaper.Settings.SingleInstance");
   if (one && GetLastError() == ERROR_ALREADY_EXISTS) {
-    for (int i = 0; i < 20; ++i) {
-      HWND existing = FindWindowW(L"TWallPaperSettings", nullptr);
+    for (int i = 0; i < 30; ++i) {
+      HWND existing = FindWindowW(tw::kSettingsClass, nullptr);
       if (existing) {
-        if (IsIconic(existing))
-          ShowWindow(existing, SW_RESTORE);
-        else
+        DWORD pid = 0;
+        GetWindowThreadProcessId(existing, &pid);
+        if (pid) AllowSetForegroundWindow(pid);
+        // Ask the window itself to come forward: SetForegroundWindow from this dying process is
+        // often refused by the foreground lock, which made repeated tray clicks look dead.
+        if (!PostMessageW(existing, tw::kMsgShowSettings, 0, 0)) {
+          if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
           ShowWindow(existing, SW_SHOW);
-        SetForegroundWindow(existing);
+          SetForegroundWindow(existing);
+        }
         break;
       }
       Sleep(100);  // the first instance may still be creating its window
