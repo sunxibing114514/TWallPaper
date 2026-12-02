@@ -61,6 +61,9 @@ class VideoPlayer {
   HRESULT EnsureProcessor(UINT inW, UINT inH, DXGI_FORMAT inFmt);
   HRESULT BlitToTarget(ID3D11Texture2D* src);
   void EnsureAudio();
+  // Tears the audio feeder down. A feeder whose thread is wedged inside the audio device is leaked
+  // on purpose (see AudioFeeder::Stop): freeing memory a live thread still touches would crash.
+  void CloseAudio();
 
   D3dDevice* d3d_ = nullptr;
   ComPtr<IMFSourceReader> reader_;

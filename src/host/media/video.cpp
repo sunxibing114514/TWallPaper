@@ -136,6 +136,9 @@ class AudioFeeder {
       return false;
     }
     clock_ = clock;
+    muted_ = muted;
+    volume_ = volume;
+    startHns_ = startHns;
     ComPtr<IMFAttributes> attrs;
     MFCreateAttributes(attrs.put(), 1);
     if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attrs.get(), reader_.put()))) {
@@ -155,6 +158,19 @@ class AudioFeeder {
       if (err) *err = "audio format unsupported";
       return false;
     }
+    // Activating the rendering sink, attaching the presentation clock and setting the volume used to
+    // happen right here, i.e. on the render thread, once per item. A single slow or stuck audio
+    // endpoint (a driver that never returns, a Bluetooth headset tearing down) then blocked every
+    // following item while a folder was being opened. That work moved to the feeder thread: the
+    // picture starts immediately and a broken endpoint only costs the sound of one file.
+    if (clock_) clock_->AddRef();  // paired with Stop(); keeps the clock alive if the feeder is wedged
+    stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    thread_ = CreateThread(nullptr, 0, &AudioFeeder::ThreadThunk, this, 0, nullptr);
+    return thread_ != nullptr;
+  }
+
+  // Device-facing half of Start(), run on the feeder thread.
+  bool InitSink() {
     if (FAILED(MFCreateAudioRendererActivate(activate_.put()))) return false;
     if (FAILED(activate_->ActivateObject(IID_PPV_ARGS(sink_.put())))) return false;
     if (FAILED(sink_->GetStreamSinkByIndex(0, streamSink_.put()))) return false;
@@ -173,21 +189,18 @@ class AudioFeeder {
 
     // Started after the video has been playing (the user un-muted): line the audio reader up with
     // the presentation clock, otherwise it replays the file from 0 under a picture that is at 3:12.
-    if (startHns > 0) {
+    if (startHns_ > 0) {
       PROPVARIANT v;
       PropVariantInit(&v);
       v.vt = VT_I8;
-      v.hVal.QuadPart = startHns;
+      v.hVal.QuadPart = startHns_;
       reader_->SetCurrentPosition(GUID_NULL, v);
       PropVariantClear(&v);
     }
 
     if (FAILED(sink_->SetPresentationClock(clock_))) return false;
-    SetVolume(muted, volume);
-
-    stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    thread_ = CreateThread(nullptr, 0, &AudioFeeder::ThreadThunk, this, 0, nullptr);
-    return thread_ != nullptr;
+    SetVolume(muted_, volume_);
+    return true;
   }
 
   // Volume/mute are applied in software on the PCM samples we feed the sink: no dependency on
@@ -221,12 +234,26 @@ class AudioFeeder {
     buf->Unlock();
   }
 
-  void Stop() {
+  bool Stop() {
+    if (!stop_ && !thread_) return true;  // never started, or already stopped
     if (stop_) SetEvent(stop_);
+    bool exited = true;
     if (thread_) {
-      WaitForSingleObject(thread_, 2000);
-      CloseHandle(thread_);
+      exited = WaitForSingleObject(thread_, 3000) == WAIT_OBJECT_0;
+      CloseHandle(thread_);  // legal even if the thread is still running; the thread keeps its own
       thread_ = nullptr;
+    }
+    if (!exited) {
+      // The feeder is wedged inside the audio endpoint and will not return. Freeing the objects it
+      // is still using (or closing the event it is waiting on) would crash or hang the process, so
+      // hand everything to the process: the caller leaks this feeder object as a whole and the
+      // reference we took on the clock keeps that alive too. A few leaked bytes are much cheaper
+      // than a frozen wallpaper.
+      return false;
+    }
+    if (clock_) {
+      clock_->Release();
+      clock_ = nullptr;
     }
     if (stop_) {
       CloseHandle(stop_);
@@ -237,6 +264,7 @@ class AudioFeeder {
     sink_.reset();
     activate_.reset();
     reader_.reset();
+    return true;
   }
 
  private:
@@ -246,6 +274,10 @@ class AudioFeeder {
   }
 
   void Run() {
+    if (!InitSink()) {
+      LOGW("audio feeder: sink init failed or audio device unavailable");
+      return;
+    }
     while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
       DWORD idx = 0, flags = 0;
       LONGLONG ts = 0;
@@ -289,6 +321,9 @@ class AudioFeeder {
   bool floatFormat_ = false;
   ComPtr<IMFSourceReader> reader_;
   IMFPresentationClock* clock_ = nullptr;
+  bool muted_ = false;
+  double volume_ = 1.0;
+  LONGLONG startHns_ = 0;
   HANDLE stop_ = nullptr;
   HANDLE thread_ = nullptr;
 };
@@ -658,13 +693,22 @@ void VideoPlayer::SetRate(double rate) {
   const bool neutral = std::fabs(rate_ - 1.0) < 0.001;
   if (!neutral) {
     // The audio sink plays at 1x only; leaving it running under a 2x picture drifts into noise.
-    if (audio_) {
-      audio_->Stop();
-      audio_.reset();
-    }
+    CloseAudio();
     audioOn_ = false;
   } else if (wantAudio_ && !muted_ && !audio_) {
     EnsureAudio();
+  }
+}
+
+// A feeder whose thread is wedged in the audio device reports failure; leaking it keeps its thread
+// (and the objects it is still using) alive, which is far better than a crash or a frozen picture.
+void VideoPlayer::CloseAudio() {
+  if (!audio_) return;
+  if (audio_->Stop()) {
+    audio_.reset();
+  } else {
+    LOGW("audio feeder wedged in the device; abandoning it");
+    audio_.release();
   }
 }
 
@@ -686,10 +730,7 @@ void VideoPlayer::EnsureAudio() {
 }
 
 void VideoPlayer::Close() {
-  if (audio_) {
-    audio_->Stop();
-    audio_.reset();
-  }
+  CloseAudio();
   audioOn_ = false;
   if (clock_) clock_->Stop();
   vp_.reset();

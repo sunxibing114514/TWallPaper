@@ -131,7 +131,7 @@ class Engine {
   int fpsCap_ = 0;
   int openedCapH_ = -1;  // output height the current decoder was opened with
   bool openedHw_ = true;  // hardware-decode flag the current decoder was opened with
-  int presentedFrames_ = 0;
+  std::atomic<int> presentedFrames_{0};  // ++ on the render thread, drained by PollProcessStats
   int measuredFps_ = 0;
   int64_t fpsWindowStart_ = 0;
   LONGLONG lastPresentHns_ = 0;
@@ -144,7 +144,6 @@ class Engine {
   ULONGLONG lastCpu100ns_ = 0;
   int64_t lastCpuSampleMs_ = 0;
   double cpuPct_ = 0.0;
-  std::atomic<int> presentedFrames_{0};  // incremented on the render thread, drained by PollProcessStats
 };
 
 }  // namespace tw
