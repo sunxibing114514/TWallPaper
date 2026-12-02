@@ -54,10 +54,13 @@ Topology ClassifyTopology(bool norbdHint, bool defUnderProgman, bool defLayered,
 void NudgeProgman(HWND progman) {
   if (!progman) return;
   DWORD_PTR r = 0;
+  // Abort immediately if Progman is busy rather than blocking the caller (the mount path runs on the
+  // UI thread); a hung or busy shell must not stall the whole app.
+  constexpr UINT kTimeout = 300;
   // 0xD/0x1 is the form that reliably spawns the wallpaper WorkerW on 19041+.
-  SendMessageTimeoutW(progman, 0x052C, (WPARAM)0xD, (LPARAM)0x1, SMTO_NORMAL, 1000, &r);
+  SendMessageTimeoutW(progman, 0x052C, (WPARAM)0xD, (LPARAM)0x1, SMTO_ABORTIFHUNG, kTimeout, &r);
   if (!FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr)) {
-    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, &r);
+    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_ABORTIFHUNG, kTimeout, &r);
   }
 }
 

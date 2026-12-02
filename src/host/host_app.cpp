@@ -24,6 +24,7 @@ constexpr UINT_PTR kRotationTimerId = 1;
 constexpr UINT_PTR kPerfTimerId = 2;
 constexpr UINT_PTR kHealthTimerId = 3;  // 3 秒一次：确认壁纸窗口还挂在真正的桌面宿主下面
 constexpr UINT_PTR kSaveTimerId = 4;    // 配置写盘合并：拖动滑块时不每帧 fsync
+constexpr ULONGLONG kMountRetryCooldownMs = 20000;  // 挂载失败后的退避，见 EnsureMountedIfNeeded
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"TWallPaper";
 
@@ -280,7 +281,18 @@ bool HostApp::MountDesktop() {
 void HostApp::EnsureMountedIfNeeded() {
   if (!engine_ || currentId_.empty()) return;
   if (mounter_.mounted()) return;
-  if (MountDesktop()) engine_->RequestRedraw();
+  const ULONGLONG now = GetTickCount64();
+  if (mountFailedAt_ != 0 && now - mountFailedAt_ < kMountRetryCooldownMs) {
+    // The last mount failed; retrying it for every item the engine fails to open would turn a
+    // folder of unplayable videos into a wall of Progman nudges (up to 1 s each) on the UI thread.
+    return;
+  }
+  if (MountDesktop()) {
+    mountFailedAt_ = 0;
+    engine_->RequestRedraw();
+  } else {
+    mountFailedAt_ = now;
+  }
 }
 
 void HostApp::SaveUserWallpaperOnce() {
@@ -339,6 +351,9 @@ void HostApp::RestoreUserWallpaper() {
 
 void HostApp::RemountDesktop() {
   if (!cfg_.GetSnapshot().wallpaperEnabled) return;
+  // The desktop host is gone (explorer restart, resolution change): force a fresh attempt, so the
+  // cooldown that guards against mount storms is cleared here.
+  mountFailedAt_ = 0;
   mounter_.Unmount();
   MountDesktop();
   if (engine_) engine_->RequestRedraw();
@@ -436,7 +451,9 @@ void HostApp::ShowItemById(const std::string& id, bool fade) {
   std::string itemId = id;
   cfg_.Mutate(
       [](Config& c, void* user) { c.state.lastItemId = *static_cast<std::string*>(user); }, &itemId);
-  SaveConfig();
+  // Scheduled rather than immediate: advancing through a folder of videos (rotation, or the
+  // fail loop over unreadable files) must not fsync once per item on the UI thread.
+  ScheduleSave();
   BroadcastEvent("now_playing",
                  [&] {
                    Json j = Json::MakeObject();

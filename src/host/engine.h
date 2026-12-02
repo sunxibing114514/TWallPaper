@@ -75,7 +75,10 @@ class Engine {
 
  private:
   void ThreadMain();
-  bool LoadItemLocked(const MediaItem& item);
+  // Opens media and swaps engine state. Render thread only, deliberately *not* holding stateMu_:
+  // a video Open() can take seconds (Media Foundation probe, hardware decoder, audio endpoint), and
+  // every other thread that needed stateMu_ used to block for that whole time.
+  bool LoadItem(const MediaItem& item, bool fade);
   void CloseMediaLocked();
   void CapturePrevLocked(ID3D11Texture2D* src);
   void ReleasePrevLocked();
@@ -83,6 +86,10 @@ class Engine {
   void RequestNextLocked(const char* why);
   void DrawOnceLocked();
   void TickVideoLocked();
+  // Copies the media state into the status snapshot. Call with stateMu_ held; it only ever takes
+  // statusMu_, so GetStatus() on the UI thread never waits on the render lock.
+  void PublishStatusLocked();
+  void SetError(const std::string& err);
   // Re-resolves the three-level overrides and pushes volume/mute/rate straight into the running
   // player. Without this the settings sliders only took effect on the next item: a config patch
   // merely set `dirty_`, which the video path never reads.
@@ -103,9 +110,10 @@ class Engine {
   std::atomic<bool> lowPower_{false};
   std::atomic<bool> needsNext_{false};
 
-  mutable std::mutex stateMu_;
+  mutable std::mutex stateMu_;       // guards the few fields other threads may still read
+  mutable std::mutex statusMu_;      // guards cached_, lastError_, pauseReason_
   std::optional<MediaItem> pendingItem_;
-  bool pendingFade_ = true;
+  std::atomic<bool> pendingFade_{true};
   MediaItem item_;
   bool hasItem_ = false;
   bool isVideo_ = false;
@@ -136,6 +144,7 @@ class Engine {
   ULONGLONG lastCpu100ns_ = 0;
   int64_t lastCpuSampleMs_ = 0;
   double cpuPct_ = 0.0;
+  std::atomic<int> presentedFrames_{0};  // incremented on the render thread, drained by PollProcessStats
 };
 
 }  // namespace tw

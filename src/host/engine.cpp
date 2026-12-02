@@ -60,9 +60,39 @@ void Engine::RequestNextLocked(const char* why) {
   if (failStreak_ < 8) {
     if (deps_.onNeedsNext) deps_.onNeedsNext();
   } else if (failStreak_ == 8) {
-    lastError_ = "没有可播放的媒体（已连续失败 8 次，轮播暂停）";
-    LOGW("%s", lastError_.c_str());
-    if (deps_.onFatal) deps_.onFatal(lastError_);
+    SetError("没有可播放的媒体（已连续失败 8 次，轮播暂停）");
+    std::string why;
+    {
+      std::lock_guard<std::mutex> lk(statusMu_);
+      why = lastError_;
+    }
+    LOGW("%s", why.c_str());
+    if (deps_.onFatal) deps_.onFatal(why);
+  }
+}
+
+void Engine::SetError(const std::string& err) {
+  std::lock_guard<std::mutex> lk(statusMu_);
+  lastError_ = err;
+}
+
+void Engine::PublishStatusLocked() {
+  Status s;
+  {
+    std::lock_guard<std::mutex> lk(statusMu_);
+    s = cached_;  // perf fields belong to PollProcessStats(); never clobber them here
+  }
+  s.enabled = enabled_;
+  s.paused = paused_;
+  s.hasItem = hasItem_;
+  s.isVideo = isVideo_;
+  s.hwDecode = hwMode_;
+  s.decodeMode = decodeMode_;
+  s.itemName = Narrow(item_.name);
+  {
+    std::lock_guard<std::mutex> lk(statusMu_);
+    s.error = lastError_;
+    cached_ = s;
   }
 }
 
@@ -80,7 +110,7 @@ void Engine::SetPaused(bool paused, const char* reason) {
   if (paused_ == paused) return;
   paused_ = paused;
   {
-    std::lock_guard<std::mutex> lk(stateMu_);
+    std::lock_guard<std::mutex> lk(statusMu_);
     pauseReason_ = paused ? (reason ? reason : "paused") : "";
   }
   LOGI("engine %s (%s)", paused ? "paused" : "resumed", reason ? reason : "");
@@ -149,8 +179,7 @@ void Engine::ReleasePrevLocked() {
   havePrev_ = false;
 }
 
-bool Engine::LoadItemLocked(const MediaItem& item) {
-  const bool fade = pendingFade_;
+bool Engine::LoadItem(const MediaItem& item, bool fade) {
   const Config cfgSnap = deps_.cfg->Snapshot();
   const int fadeMs = cfgSnap.rotation.transition == "fade" ? cfgSnap.rotation.transitionMs : 0;
   // Keep the last frame for a crossfade.
@@ -181,7 +210,7 @@ bool Engine::LoadItemLocked(const MediaItem& item) {
     if (!p->Open(*deps_.d3d, item.path, capH, cfgSnap.playback.hardwareDecode, !eff_.mute,
                  eff_.mute, eff_.volume, eff_.playbackRate, &err)) {
       LOGE("open failed: %s (%s)", Narrow(item.name).c_str(), err.c_str());
-      lastError_ = err;
+      SetError(err);
       return false;
     }
     hwMode_ = p->hardware();
@@ -191,7 +220,7 @@ bool Engine::LoadItemLocked(const MediaItem& item) {
     std::string err;
     if (!deps_.d3d->LoadImage(item.path, image_, &err)) {
       LOGE("image load failed: %s (%s)", Narrow(item.name).c_str(), err.c_str());
-      lastError_ = err;
+      SetError(err);
       return false;
     }
   }
@@ -282,13 +311,13 @@ void Engine::TickVideoLocked() {
   HRESULT hr = player_->NextFrame(&tex, &srv, &ts);
   if (hr == MF_E_UNSUPPORTED_BYTESTREAM_TYPE || (player_ && player_->protectedContent())) {
     LOGW("protected content rejected: %s", Narrow(item_.name).c_str());
-    lastError_ = "不支持的视频（受保护内容）";
+    SetError("不支持的视频（受保护内容）");
     RequestNextLocked("protected");
     return;
   }
   if (FAILED(hr) || !srv) {
     LOGW("decode failed 0x%08lx for %s", (unsigned long)hr, Narrow(item_.name).c_str());
-    lastError_ = "解码失败";
+    SetError("解码失败");
     RequestNextLocked("decode");
     return;
   }
@@ -325,13 +354,6 @@ void Engine::SetLowPower(bool on) {
 
 bool Engine::TakeNeedsNext() { return needsNext_.exchange(false); }
 
-std::string Engine::TakeError() {
-  std::lock_guard<std::mutex> lk(stateMu_);
-  std::string e = lastError_;
-  lastError_.clear();
-  return e;
-}
-
 void Engine::ThreadMain() {
   SetThreadDescription(GetCurrentThread(), L"TWallPaper.Render");
   for (;;) {
@@ -339,21 +361,37 @@ void Engine::ThreadMain() {
     if (cfgDirty_.exchange(false)) {
       std::lock_guard<std::mutex> lk(stateMu_);
       ApplyLiveConfigLocked();
+      PublishStatusLocked();
     }
-    bool hasPending = false;
+    // Publish every iteration: GetStatus() reads only statusMu_, so a video that is slow to open
+    // (or a hung MF call) can never stall the UI thread.
+    {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      PublishStatusLocked();
+    }
+    // The open itself runs *without* stateMu_ so nothing that does need it (ShowItem, SetPaused,
+    // the settings snapshot) waits on a decoder probe.
+    std::optional<MediaItem> pending;
+    bool pendingFade = true;
     {
       std::lock_guard<std::mutex> lk(stateMu_);
       if (pendingItem_) {
-        if (LoadItemLocked(*pendingItem_)) {
-          failStreak_ = 0;
-        } else {
-          RequestNextLocked("open");
-        }
+        pending = *pendingItem_;
+        pendingFade = pendingFade_;
         pendingItem_.reset();
-        hasPending = true;
       }
     }
-    if (hasPending) continue;
+    if (pending) {
+      const bool ok = LoadItem(*pending, pendingFade);
+      std::lock_guard<std::mutex> lk(stateMu_);
+      if (ok) {
+        failStreak_ = 0;
+      } else {
+        RequestNextLocked("open");
+      }
+      PublishStatusLocked();
+      continue;
+    }
 
     if (!enabled_) {
       if (deps_.mounter->mounted()) deps_.mounter->Unmount();
@@ -395,20 +433,23 @@ void Engine::ThreadMain() {
 }
 
 Engine::Status Engine::GetStatus() const {
-  std::lock_guard<std::mutex> lk(stateMu_);
-  Status s = cached_;
+  Status s;
+  {
+    // Only ever touches statusMu_; the render lock is deliberately not involved so a busy decoder
+    // cannot block the tray tooltip, the settings window or the next-item click.
+    std::lock_guard<std::mutex> lk(statusMu_);
+    s = cached_;
+  }
   s.enabled = enabled_;
   s.paused = paused_;
-  s.hasItem = hasItem_;
-  s.isVideo = isVideo_;
-  s.decodeMode = decodeMode_;
   s.topology = TopologyName(deps_.mounter->topology());
   s.mountLevel = MountLevelName(deps_.mounter->level());
-  s.itemName = Narrow(item_.name);
-  s.error = lastError_;
-  s.hwDecode = hwMode_;
-  s.cpuPct = cpuPct_;
   return s;
+}
+
+std::string Engine::TakeError() {
+  std::lock_guard<std::mutex> lk(statusMu_);
+  return lastError_;
 }
 
 void Engine::PollProcessStats() {
@@ -438,12 +479,11 @@ void Engine::PollProcessStats() {
   int64_t nowMs = NowUnixMs();
   if (fpsWindowStart_ == 0) fpsWindowStart_ = nowMs;
   if (nowMs - fpsWindowStart_ >= 1000) {
-    measuredFps_ = presentedFrames_;
-    presentedFrames_ = 0;
+    measuredFps_ = (int)presentedFrames_.exchange(0);
     fpsWindowStart_ = nowMs;
   }
 
-  std::lock_guard<std::mutex> lk(stateMu_);
+  std::lock_guard<std::mutex> lk(statusMu_);
   cached_.workingSetMb = ws / (1024 * 1024);
   cached_.handles = (int)handles;
   cached_.fps = measuredFps_;

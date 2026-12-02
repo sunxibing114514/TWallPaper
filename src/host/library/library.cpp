@@ -21,6 +21,8 @@
 namespace tw {
 namespace {
 
+constexpr size_t kThumbRequestsPerScan = 40;  // bounds the background thumbnail backlog per scan
+
 std::wstring RelPathOf(const std::wstring& folder, const std::wstring& file) {
   if (file.size() > folder.size()) {
     std::wstring rel = file.substr(folder.size());
@@ -256,6 +258,17 @@ void Library::RescanAsync() {
       statuses_.swap(st);
     }
     ApplyConfigItems();
+    // Fill in cached thumbnails for the images the settings grid otherwise shows as grey boxes.
+    // Bounded per scan: a huge library must not queue thousands of decode jobs, and videos keep
+    // their "play" placeholder because decoding video frames here would compete with playback.
+    size_t queued = 0;
+    for (const auto& it : items_) {
+      if (queued >= kThumbRequestsPerScan) break;
+      if (it.isVideo || HasThumb(it)) continue;
+      RequestThumb(it);
+      ++queued;
+    }
+    if (queued) LOGI("requested %zu thumbnail(s)", queued);
     LOGI("library scanned: %zu items", Count());
     if (notify_) notify_("library");
   });

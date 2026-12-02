@@ -98,6 +98,7 @@ class HostApp {
   bool appliedEnabled_ = false;      // last value pushed to the engine
   bool haveSavedWallpaper_ = false;  // we touched HKCU/desktop wallpaper -> must restore on exit
   std::wstring savedWallpaper_;
+  ULONGLONG mountFailedAt_ = 0;  // GetTickCount64 of the last failed MountDesktop(); 0 = never
 };
 
 }  // namespace tw
