@@ -242,12 +242,16 @@ void HostApp::Shutdown() {
 bool HostApp::MountDesktop() {
   if (!cfg_.GetSnapshot().wallpaperEnabled) return false;
   if (currentId_.empty()) return false;  // nothing to render yet: leave the system wallpaper alone
+  const ULONGLONG mountStart = GetTickCount64();
   std::string err;
   if (mounter_.Mount(d3d_, monitors_.all(), &err)) {
+    const ULONGLONG mountMs = GetTickCount64() - mountStart;
+    if (mountMs > 1000) LOGW("slow mount (%llu ms)", (unsigned long long)mountMs);
     UpdateTrayState();
     return true;
   }
-  LOGE("desktop mount failed: %s", err.c_str());
+  const ULONGLONG failMs = GetTickCount64() - mountStart;
+  LOGE("desktop mount failed after %llu ms: %s", (unsigned long long)failMs, err.c_str());
   // We are about to overwrite the user's wallpaper: remember it so quitting puts it back.
   SaveUserWallpaperOnce();
   // Degrade: static wallpaper using the cached thumbnail of the current item (never a media copy).

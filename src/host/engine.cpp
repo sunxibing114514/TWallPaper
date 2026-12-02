@@ -180,6 +180,7 @@ void Engine::ReleasePrevLocked() {
 }
 
 bool Engine::LoadItem(const MediaItem& item, bool fade) {
+  const ULONGLONG openStart = GetTickCount64();
   const Config cfgSnap = deps_.cfg->Snapshot();
   const int fadeMs = cfgSnap.rotation.transition == "fade" ? cfgSnap.rotation.transitionMs : 0;
   // Keep the last frame for a crossfade.
@@ -228,6 +229,11 @@ bool Engine::LoadItem(const MediaItem& item, bool fade) {
   fade_ = fade && havePrev_ ? 0.0f : 1.0f;
   fadeStartMs_ = NowUnixMs();
   fadeMs_ = fade ? fadeMs : 0;
+  // A slow open is the one thing that can still stall the picture (Media Foundation calls cannot be
+  // interrupted): log it with the file name so a single bad file can be identified from the log.
+  const ULONGLONG openMs = GetTickCount64() - openStart;
+  if (openMs > 1500)
+    LOGW("slow open (%llu ms): %s", (unsigned long long)openMs, Narrow(item.path).c_str());
   LOGI("engine item: %s (%s)", Narrow(item.name).c_str(), decodeMode_.c_str());
   return true;
 }
