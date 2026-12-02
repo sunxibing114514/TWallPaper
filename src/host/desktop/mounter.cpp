@@ -170,7 +170,10 @@ bool WallWindow::TestFirstFrame(D3dDevice& d3d) {
   const float c[4] = {0.02f, 0.02f, 0.03f, 1.0f};
   d3d.ctx()->ClearRenderTargetView(rtv_.get(), c);
   d3d.ctx()->Flush();
-  return Present(true);
+  // No vsync: this only asks whether the swapchain can present at all. Waiting for a vblank per
+  // monitor made every mount (which runs on the UI thread, where Windows also waits on us) up to a
+  // full refresh longer for no benefit.
+  return Present(false);
 }
 
 void WallWindow::Destroy() {

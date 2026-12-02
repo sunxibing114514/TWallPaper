@@ -55,6 +55,7 @@ void Ui::resetFormatCache() {
     if (kv.second) kv.second->Release();
   fmtCache_.clear();
   textHCache_.clear();
+  ellipsisCache_.clear();
   if (baseFmt_) {
     baseFmt_->Release();
     baseFmt_ = nullptr;
@@ -163,6 +164,15 @@ std::wstring Ui::ellipsize(const std::wstring& s, float size, float width) {
   float est = 0.0f;
   for (wchar_t c : s) est += (c >= 0x2E80 ? 1.0f : 0.55f) * size;
   if (est <= width * 0.98f) return s;
+  // Everything past this point costs several text layouts. The same path/name is asked for on every
+  // frame (and every mouse move repaints), so the result is memoised per (text, size, width).
+  std::wstring cacheKey = s;
+  cacheKey += L'\x1f';
+  cacheKey += std::to_wstring((int)(size * 10));
+  cacheKey += L'/';
+  cacheKey += std::to_wstring((int)(width * 2));
+  auto hit = ellipsisCache_.find(cacheKey);
+  if (hit != ellipsisCache_.end()) return hit->second;
   const float avail = width * scale_;
   if (textW(s, size) <= avail) return s;
   static const std::wstring kEll = L"…";
@@ -185,7 +195,10 @@ std::wstring Ui::ellipsize(const std::wstring& s, float size, float width) {
   }
   std::wstring out = s.substr(0, lo);
   while (!out.empty() && (out.back() & 0xFC00) == 0xD800) out.pop_back();
-  return out + kEll;
+  out += kEll;
+  if (ellipsisCache_.size() > 512) ellipsisCache_.clear();
+  ellipsisCache_[std::move(cacheKey)] = out;
+  return out;
 }
 
 void Ui::circle(float cx, float cy, float radius, D2D1_COLOR_F color) {

@@ -24,7 +24,12 @@ constexpr UINT_PTR kRotationTimerId = 1;
 constexpr UINT_PTR kPerfTimerId = 2;
 constexpr UINT_PTR kHealthTimerId = 3;  // 3 秒一次：确认壁纸窗口还挂在真正的桌面宿主下面
 constexpr UINT_PTR kSaveTimerId = 4;    // 配置写盘合并：拖动滑块时不每帧 fsync
+constexpr UINT_PTR kSnapshotTimerId = 5;  // 快照合并：扫描/导入时一次事件一条消息，不是每条一条
+constexpr UINT_PTR kThumbTimerId = 6;     // 缩略图事件合并：一次扫描会生成上千个，合并成每 200ms 一条
 constexpr ULONGLONG kMountRetryCooldownMs = 20000;  // 挂载失败后的退避，见 EnsureMountedIfNeeded
+// A message that occupies the UI thread this long is what makes the desktop, the tray menu and the
+// settings panel look frozen; log it with the message id so it can be found in a log after a report.
+constexpr ULONGLONG kSlowMsgMs = 400;
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"TWallPaper";
 
@@ -52,6 +57,20 @@ void PostPack(HWND hwnd, std::function<void()> fn) {
   auto* p = new EventPack{std::move(fn)};
   if (!PostMessageW(hwnd, WM_APP_RUN, 0, reinterpret_cast<LPARAM>(p))) delete p;
 }
+
+// Times one dispatched message. Windows keeps the desktop's taskbar, the tray menu and every
+// cross-thread SendMessage waiting while this thread is busy, so a slow handler here is exactly what
+// the user sees as "卡死" — record which message it was while it is still fresh.
+struct SlowMsg {
+  ULONGLONG t0;
+  UINT msg;
+  ~SlowMsg() {
+    const ULONGLONG dt = GetTickCount64() - t0;
+    if (dt >= kSlowMsgMs) {
+      LOGW("slow message 0x%04x held the UI thread for %llu ms", msg, (unsigned long long)dt);
+    }
+  }
+};
 
 bool WatchConfigEqual(const Config& a, const Config& b) {
   if (a.watchEnabled != b.watchEnabled || a.watchDebounceMs != b.watchDebounceMs) return false;
@@ -138,9 +157,10 @@ bool HostApp::Init() {
     PostPack(hwnd_, [this, kind] {
       if (kind == "thumb") {
         // A cached thumbnail was written. Rebuilding the playlist and streaming a full snapshot for
-        // this used to run on the UI thread up to 40 times per scan; the panel only needs to forget
-        // its "no thumbnail" markers and repaint.
-        BroadcastEvent("thumb", Json());
+        // this used to run on the UI thread up to 40 times per scan. The panel only needs to forget
+        // its "no thumbnail" markers and repaint — and a scan writes one thumbnail per file, so the
+        // events are coalesced instead of making the panel repaint thousands of times.
+        BroadcastThumb();
         return;
       }
       RebuildPlaylist();
@@ -210,6 +230,7 @@ bool HostApp::Init() {
   UpdateRotationTimer();
   UpdateTrayState();
   SetTimer(hwnd_, kHealthTimerId, 3000, nullptr);
+  StartUiWatchdog();
 
   const Config snap = cfg_.GetSnapshot();
   if (!snap.state.lastItemId.empty()) ShowItemById(snap.state.lastItemId, false);
@@ -220,6 +241,7 @@ bool HostApp::Init() {
 void HostApp::Shutdown() {
   if (shuttingDown_) return;
   shuttingDown_ = true;
+  StopUiWatchdog();
   StopWatching();
   if (saveTimer_) {
     // A drag was still being coalesced: write it out before the process goes away.
@@ -252,6 +274,42 @@ void HostApp::Shutdown() {
     // would crash on exit; the process is going away, so leave those objects to the OS.
     LOGW("skipping D3D/Media Foundation teardown: the render thread did not stop");
   }
+}
+
+// A timer cannot report a stuck UI thread — it runs on that thread. This one watches from outside:
+// if no message has been dispatched for several seconds the thread is inside a handler (a mount, a
+// decoder, a config write), which is the state the user describes as the app freezing. The log then
+// names the message that never returned instead of leaving us guessing.
+void HostApp::StartUiWatchdog() {
+  if (uiWatchdog_.joinable()) return;
+  uiWatchdogStop_ = false;
+  uiTick_.store(GetTickCount64(), std::memory_order_relaxed);
+  uiWatchdog_ = std::thread([this] {
+    constexpr ULONGLONG kStallMs = 6000;  // the health timer dispatches every 3 s, so this cannot idle
+    ULONGLONG last = uiTick_.load(std::memory_order_relaxed);
+    ULONGLONG since = last;
+    ULONGLONG nextReport = 0;
+    while (!uiWatchdogStop_.load()) {
+      Sleep(1000);
+      const ULONGLONG now = uiTick_.load(std::memory_order_relaxed);
+      if (now != last) {
+        last = now;
+        since = now;
+        nextReport = 0;
+        continue;
+      }
+      if (now - since >= kStallMs && now >= nextReport) {
+        LOGW("UI thread has not dispatched a message for %llu s (stuck in 0x%04x)",
+             (unsigned long long)((now - since) / 1000), uiLastMsg_.load());
+        nextReport = now + kStallMs;  // one line per stall window, not once per second
+      }
+    }
+  });
+}
+
+void HostApp::StopUiWatchdog() {
+  uiWatchdogStop_ = true;
+  if (uiWatchdog_.joinable()) uiWatchdog_.join();
 }
 
 bool HostApp::MountDesktop() {
@@ -694,7 +752,33 @@ Json HostApp::BuildPerf() {
 
 void HostApp::BroadcastSnapshot() {
   if (!ipc_ || ipc_->sessionCount() == 0) return;
+  // Coalesce. A rescan, an import or a watcher burst raises one library notification per batch —
+  // sometimes per file — and each one used to build and serialise the whole media list (megabytes on
+  // a large library) on the UI thread, then make the panel parse all of it. That stream is what left
+  // the tray menu, the desktop and the panel unresponsive during a scan; 120 ms behind the last event
+  // is invisible to the user and collapses the burst into one frame.
+  snapshotDirty_ = true;
+  if (!snapshotTimer_ && hwnd_) snapshotTimer_ = SetTimer(hwnd_, kSnapshotTimerId, 120, nullptr);
+}
+
+void HostApp::FlushSnapshot() {
+  if (snapshotTimer_ && hwnd_) {
+    KillTimer(hwnd_, kSnapshotTimerId);
+    snapshotTimer_ = 0;
+  }
+  if (!snapshotDirty_) return;
+  snapshotDirty_ = false;
+  if (!ipc_ || ipc_->sessionCount() == 0) return;
   ipc_->Broadcast(IpcMake("snapshot", BuildSnapshot()));
+}
+
+// One thumbnail is written per file while a folder is scanned for the first time. Sending an event per
+// file made the panel invalidate and repaint its whole page thousands of times in a row — the window
+// was busy painting from the first scan until long after it finished, which is what "卡死" looked like.
+void HostApp::BroadcastThumb() {
+  if (!ipc_ || ipc_->sessionCount() == 0) return;
+  if (thumbTimer_ || !hwnd_) return;  // already one pending: it will cover this event too
+  thumbTimer_ = SetTimer(hwnd_, kThumbTimerId, 200, nullptr);
 }
 
 void HostApp::BroadcastEvent(const char* kind, const Json& data) {
@@ -993,6 +1077,10 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
 }
 
 LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  const ULONGLONG msgStart = GetTickCount64();
+  SlowMsg slow{msgStart, msg};
+  uiTick_.store(msgStart, std::memory_order_relaxed);
+  uiLastMsg_.store(msg, std::memory_order_relaxed);
   if (msg == taskbarCreatedMsg_ && taskbarCreatedMsg_) {
     LOGI("TaskbarCreated: explorer restarted, remounting");
     if (cfg_.GetSnapshot().trayIconEnabled) tray_.Add(h, nullptr, L"TWallPaper");
@@ -1052,6 +1140,16 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         saveTimer_ = 0;
         std::string err;
         if (!cfg_.Save(&err)) LOGE("config save failed: %s", err.c_str());
+        return 0;
+      }
+      if (wp == kSnapshotTimerId) {
+        FlushSnapshot();
+        return 0;
+      }
+      if (wp == kThumbTimerId) {
+        if (thumbTimer_) KillTimer(h, kThumbTimerId);
+        thumbTimer_ = 0;
+        BroadcastEvent("thumb", Json());
         return 0;
       }
       break;

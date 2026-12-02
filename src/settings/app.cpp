@@ -30,6 +30,17 @@ constexpr UINT WM_APP_CLOSE = WM_APP + 62;  // deferred close (the button lives 
 constexpr UINT_PTR kAnimTimer = 1;
 constexpr UINT_PTR kPatchTimer = 2;
 constexpr UINT_PTR kReconnectTimer = 3;
+constexpr UINT_PTR kRepaintTimer = 4;
+constexpr UINT_PTR kThumbSweepTimer = 5;
+// Slow retry for a lost D2D target. Giving up after five fast attempts left the window permanently
+// blank (no repaint is ever scheduled again) when the device stayed lost — a driver update or a
+// remote-desktop switch — which reads as a frozen window.
+constexpr UINT_PTR kRecreateTimer = 6;
+// Windows hands out WM_PAINT only when the queue is empty, so a stream of mouse moves repaints back
+// to back and the frame time is spent entirely on painting. Repaints are floored at ~80 Hz, which is
+// faster than the eye and leaves the thread time to answer clicks.
+constexpr ULONGLONG kMinPaintGapMs = 12;
+constexpr ULONGLONG kSlowMsgMs = 400;
 constexpr size_t kMaxThumbs = 200;
 constexpr UINT kThumbMaxDim = 320;
 constexpr float kRailW = 236.0f;
@@ -37,6 +48,19 @@ constexpr float kTopH = 64.0f;
 constexpr float kPad = 28.0f;
 
 const wchar_t* kNavGlyphs[] = {L"▤", L"▥", L"⟳", L"▶", L"◉", L"◐", L"⚙", L"◫", L"i"};
+
+// Times one dispatched message; anything that keeps this thread busy for a noticeable moment is what
+// the user feels as a freeze, and the log then names the message that did it.
+struct SlowMsg {
+  ULONGLONG t0;
+  UINT msg;
+  ~SlowMsg() {
+    const ULONGLONG dt = GetTickCount64() - t0;
+    if (dt >= kSlowMsgMs) {
+      LOGW("slow message 0x%04x held the UI thread for %llu ms", msg, (unsigned long long)dt);
+    }
+  }
+};
 
 void SetCornerPreference(HWND hwnd) {
   // Win11 only; the attribute simply fails on Windows 10, which is fine (square corners there).
@@ -171,12 +195,14 @@ int App::Run(HINSTANCE inst, int attachPid) {
   if (!InitGraphics()) return 3;
 
   ConnectToHost();
+  StartWatchdog();
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
+  StopWatchdog();
   ipc_.Close();
   return 0;
 }
@@ -271,6 +297,49 @@ void App::KickAnimation() {
     SetTimer(hwnd_, kAnimTimer, 16, nullptr);
   }
   InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void App::RequestRepaint() {
+  if (!hwnd_) return;
+  const ULONGLONG now = GetTickCount64();
+  if (now - lastPaintAt_ >= kMinPaintGapMs) {
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    return;
+  }
+  // Too soon after the last frame: let one deferred invalidate cover this and any further moves.
+  if (!repaintTimer_) repaintTimer_ = SetTimer(hwnd_, kRepaintTimer, (UINT)kMinPaintGapMs, nullptr);
+}
+
+void App::StartWatchdog() {
+  if (watchdog_.joinable()) return;
+  watchdogStop_ = false;
+  uiTick_.store(GetTickCount64(), std::memory_order_relaxed);
+  watchdog_ = std::thread([this] {
+    constexpr ULONGLONG kStallMs = 5000;
+    ULONGLONG last = uiTick_.load(std::memory_order_relaxed);
+    ULONGLONG since = last;
+    ULONGLONG nextReport = 0;
+    while (!watchdogStop_.load()) {
+      Sleep(1000);
+      const ULONGLONG now = uiTick_.load(std::memory_order_relaxed);
+      if (now != last) {
+        last = now;
+        since = now;
+        nextReport = 0;
+        continue;
+      }
+      if (now - since >= kStallMs && now >= nextReport) {
+        LOGW("UI thread has not dispatched a message for %llu s (stuck in 0x%04x)",
+             (unsigned long long)((now - since) / 1000), uiLastMsg_.load());
+        nextReport = now + kStallMs;
+      }
+    }
+  });
+}
+
+void App::StopWatchdog() {
+  watchdogStop_ = true;
+  if (watchdog_.joinable()) watchdog_.join();
 }
 
 void App::Toast(const std::wstring& text) {
@@ -407,14 +476,16 @@ void App::ReleaseThumbs() {
 
 void App::Command(const char* name, Json args) { ipc_.Command(name, args); }
 
-void App::OnSnapshot(const Json& msg) {
-  const Json& payload = msg["payload"];
-  state_.snapshot = payload;
+void App::OnSnapshot(Json& msg) {
+  Json& payload = msg["payload"];
+  // Moved, not copied: with a few thousand items the payload is a megabyte-sized tree and the extra
+  // copy per snapshot was pure allocation churn on the UI thread.
+  state_.snapshot = std::move(payload);
   state_.ReindexItems();
-  if (payload.Has("config")) {
+  if (state_.snapshot.Has("config")) {
     const std::string seed = state_.cfg.appearance.seedColor;
     const std::string theme = state_.cfg.appearance.themeMode;
-    state_.cfg = Config::FromJson(payload["config"]);
+    state_.cfg = Config::FromJson(state_.snapshot["config"]);
     state_.cfg.Normalize();
     // 还有没发出去的补丁时，快照里的旧值不能盖掉用户刚拖动的结果（否则滑块会“弹回”）。
     if (pendingPatches_.IsArray() && pendingPatches_.Size() > 0)
@@ -474,18 +545,15 @@ void App::OnEvent(const Json& msg) {
       Toast(L"配置已复制到剪贴板");
     }
   } else if (kind == "thumb") {
-    // The Host generated a cached thumbnail. Drop the "this file has none" markers so the next paint
-    // asks the worker again, and repaint. Nothing else about the library changed.
-    for (auto it = thumbs_.begin(); it != thumbs_.end();) {
-      if (!it->second)
-        it = thumbs_.erase(it);
-      else
-        ++it;
-    }
+    // The Host generated cached thumbnails. Only the "this file has none" markers whose file has
+    // actually appeared are dropped: clearing the whole negative cache re-queued hundreds of decodes,
+    // failed them all again and repainted for each one — a self-sustaining loop while a scan ran. The
+    // sweep is deferred so a scan's burst of events costs one pass instead of one per event.
+    if (!thumbSweepTimer_) thumbSweepTimer_ = SetTimer(hwnd_, kThumbSweepTimer, 250, nullptr);
   } else if (kind == "now_playing" || kind == "folder_state") {
     KickAnimation();
   }
-  InvalidateRect(hwnd_, nullptr, FALSE);
+  RequestRepaint();
 }
 
 void App::DrawRail(Ui& ui, float w, float h) {
@@ -630,13 +698,17 @@ void App::Paint() {
     // the new one on the next paint.
     ReleaseThumbs();
     rt_.reset();
-    // 重建后重画一次；连续失败则停手（不烧 CPU），等下一次尺寸/DPI 变化再试。
+    // 重建后重画一次；连续失败先停手（不烧 CPU），再退到 2 秒重试一次——
+    // 设备一直丢（驱动更新、远程桌面切换）时窗口会永久空白，那看起来就是“卡死”。
     if (++targetRetries_ <= 5) {
       if (EnsureTarget(rc)) InvalidateRect(hwnd_, nullptr, FALSE);
+    } else if (!recreateTimer_) {
+      recreateTimer_ = SetTimer(hwnd_, kRecreateTimer, 2000, nullptr);
     }
   } else if (hr == S_OK) {
     targetRetries_ = 0;
   }
+  lastPaintAt_ = GetTickCount64();
   EndPaint(hwnd_, &ps);
 
   // Toast expiry is driven by the 16 ms animation timer. InvalidateRect() from inside WM_PAINT used
@@ -756,7 +828,9 @@ void App::OnThumbsDecoded() {
     thumbs_[kv.first] = bmp;
     thumbOrder_.push_back(kv.first);
   }
-  InvalidateRect(hwnd_, nullptr, FALSE);
+  // A scan delivers one batch of pixels per decoded thumbnail; coalescing keeps a whole scan from
+  // turning into a continuous repaint of the page.
+  RequestRepaint();
 }
 
 std::wstring App::PickFolder() {
@@ -872,8 +946,7 @@ void App::ApplyIpcText(const std::string& text) {
     OnEvent(jmsg);
   } else if (type == "perf") {
     state_.snapshot["perf"] = jmsg["payload"];
-    if (page_ == kPagePerformance || page_ == kPagePlayback)
-      InvalidateRect(hwnd_, nullptr, FALSE);
+    if (page_ == kPagePerformance || page_ == kPagePlayback) RequestRepaint();
   } else if (type == "ack") {
     if (!jmsg["payload"]["ok"].AsBool(true)) Toast(L"操作失败");
   }
@@ -889,7 +962,7 @@ void App::DrainDeferred() {
   deferredThumbs_ = false;
   for (const auto& f : frames) ApplyIpcText(f);
   if (thumbs) OnThumbsDecoded();
-  InvalidateRect(hwnd_, nullptr, FALSE);
+  RequestRepaint();
 }
 
 LRESULT CALLBACK App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -904,6 +977,10 @@ LRESULT CALLBACK App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+  const ULONGLONG msgStart = GetTickCount64();
+  SlowMsg slow{msgStart, msg};
+  uiTick_.store(msgStart, std::memory_order_relaxed);
+  uiLastMsg_.store(msg, std::memory_order_relaxed);
   switch (msg) {
     case WM_APP_IPC: {
       if (wp == 1) {
@@ -919,7 +996,7 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (text) ApplyIpcText(*text);
         delete text;
-        InvalidateRect(h, nullptr, FALSE);
+        RequestRepaint();
       } else if (wp == 2) {
         state_.connected = true;
         KillTimer(h, kReconnectTimer);
@@ -994,7 +1071,7 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       tme.dwFlags = TME_LEAVE;
       tme.hwndTrack = h;
       TrackMouseEvent(&tme);
-      InvalidateRect(h, nullptr, FALSE);
+      RequestRepaint();
       return 0;
     }
     case WM_MOUSELEAVE:
@@ -1063,6 +1140,35 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       }
       if (wp == kPatchTimer) {
         FlushPatches();
+        return 0;
+      }
+      if (wp == kRepaintTimer) {
+        KillTimer(h, kRepaintTimer);
+        repaintTimer_ = 0;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+      }
+      if (wp == kThumbSweepTimer) {
+        KillTimer(h, kThumbSweepTimer);
+        thumbSweepTimer_ = 0;
+        for (auto it = thumbs_.begin(); it != thumbs_.end();) {
+          if (!it->second && FileExists(it->first))
+            it = thumbs_.erase(it);
+          else
+            ++it;
+        }
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+      }
+      if (wp == kRecreateTimer) {
+        KillTimer(h, kRecreateTimer);
+        recreateTimer_ = 0;
+        RECT rc{};
+        GetClientRect(h, &rc);
+        targetRetries_ = 0;
+        if (!EnsureTarget(rc) && !recreateTimer_)
+          recreateTimer_ = SetTimer(h, kRecreateTimer, 2000, nullptr);  // still lost: keep trying slowly
+        InvalidateRect(h, nullptr, FALSE);
         return 0;
       }
       if (wp == kReconnectTimer) {

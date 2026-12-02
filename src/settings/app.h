@@ -39,7 +39,7 @@ class App {
   void DrawRail(Ui& ui, float w, float h);
   float DrawContent(Ui& ui, float x, float y, float w);
   void RebuildPalette();
-  void OnSnapshot(const Json& msg);
+  void OnSnapshot(Json& msg);  // non-const: the payload is moved into state_.snapshot
   void OnConfigOnly(const Json& cfgJson);  // light update for scalar edits (no item list)
   void OnEvent(const Json& msg);
   void SendPatch(const Json& patches);
@@ -61,6 +61,12 @@ class App {
   void KickAnimation();
   void BringToFront();  // an existing window is re-activated instead of spawning a duplicate
   void ConsumeInput();  // one-shot mouse flags are cleared exactly once per paint
+  // Coalesces repaint requests. A mouse move used to invalidate unconditionally, so a fast move
+  // queued paints back to back and the whole page was re-laid-out for each one; the window then spent
+  // its time painting instead of handling the next click.
+  void RequestRepaint();
+  void StartWatchdog();
+  void StopWatchdog();
 
   HWND hwnd_ = nullptr;
   HINSTANCE inst_ = nullptr;
@@ -111,11 +117,21 @@ class App {
   std::atomic<bool> thumbStop_{false};
   Json pendingPatches_;
   UINT_PTR patchTimer_ = 0;
+  UINT_PTR repaintTimer_ = 0;
+  UINT_PTR thumbSweepTimer_ = 0;
+  UINT_PTR recreateTimer_ = 0;
+  ULONGLONG lastPaintAt_ = 0;
   ULONGLONG lastPatchSent_ = 0;
   std::wstring pendingToast_;
   ULONGLONG toastUntil_ = 0;
   bool closeAfterQuit_ = false;
   int attachPid_ = 0;
+  // A timer cannot report a stuck UI thread; this watchdog runs outside it and logs which message
+  // never came back, so a "卡死" report points at a specific handler instead of a guess.
+  std::atomic<unsigned long long> uiTick_{0};
+  std::atomic<unsigned> uiLastMsg_{0};
+  std::thread watchdog_;
+  std::atomic<bool> watchdogStop_{false};
 };
 
 }  // namespace tw

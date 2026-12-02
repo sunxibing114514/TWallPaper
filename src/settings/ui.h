@@ -112,6 +112,10 @@ class Ui {
   // Measured wrapped-text heights. Pages measure their notes from the real text on every frame;
   // creating a text layout for each one 60 times a second showed up as input lag on big pages.
   std::unordered_map<std::wstring, float> textHCache_;
+  // Measured shortening results. Folder paths and file names are re-ellipsised on every frame, and
+  // each miss costs a binary search of text layouts — the single most expensive per-frame call on a
+  // folder page before it was cached.
+  std::unordered_map<std::wstring, std::wstring> ellipsisCache_;
   std::vector<int> focusOrder_;
   int activeId_ = 0;
   std::vector<D2D1_RECT_F> clips_;
