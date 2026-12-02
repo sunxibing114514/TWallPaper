@@ -261,8 +261,10 @@ void Library::RescanAsync() {
     // Fill in cached thumbnails for the images the settings grid otherwise shows as grey boxes.
     // Bounded per scan: a huge library must not queue thousands of decode jobs, and videos keep
     // their "play" placeholder because decoding video frames here would compete with playback.
+    // The list is copied so nothing touches items_ while another thread may be appending to it.
+    const std::vector<MediaItem> scanned = Snapshot();
     size_t queued = 0;
-    for (const auto& it : items_) {
+    for (const auto& it : scanned) {
       if (queued >= kThumbRequestsPerScan) break;
       if (it.isVideo || HasThumb(it)) continue;
       RequestThumb(it);
