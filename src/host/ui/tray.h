@@ -29,6 +29,9 @@ class Tray {
  private:
   NOTIFYICONDATAW nid_{};
   bool added_ = false;
+  // NIM_MODIFY is a synchronous message to the tray window: with a busy shell each call costs tens
+  // of milliseconds, and UpdateTrayState() runs on every item change. Only send it on a real change.
+  std::wstring tip_;
 };
 
 }  // namespace tw

@@ -22,6 +22,7 @@ bool Tray::Add(HWND owner, HICON icon, const std::wstring& tip) {
   nid_.hIcon = icon ? icon : LoadIconW(nullptr, IDI_APPLICATION);
   StringCchCopyW(nid_.szTip, ARRAYSIZE(nid_.szTip), tip.c_str());
   nid_.guidItem = kTrayGuid;
+  tip_ = tip;
   added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
   if (added_) {
     nid_.uVersion = NOTIFYICON_VERSION_4;
@@ -34,10 +35,12 @@ void Tray::Remove() {
   if (!added_) return;
   Shell_NotifyIconW(NIM_DELETE, &nid_);
   added_ = false;
+  tip_.clear();
 }
 
 void Tray::SetTip(const std::wstring& tip) {
-  if (!added_) return;
+  if (!added_ || tip == tip_) return;
+  tip_ = tip;
   StringCchCopyW(nid_.szTip, ARRAYSIZE(nid_.szTip), tip.c_str());
   Shell_NotifyIconW(NIM_MODIFY, &nid_);
 }
