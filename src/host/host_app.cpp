@@ -134,16 +134,23 @@ bool HostApp::Init() {
 
   // Library first: the engine keeps the raw pointer for its whole lifetime.
   library_ = std::make_unique<Library>(cfg_, [this](const std::string& kind) {
-    if (hwnd_)
-      PostPack(hwnd_, [this, kind] {
-        RebuildPlaylist();
-        // Also advance when the item on screen just left the library (folder removed, file deleted,
-        // switch turned off) — otherwise the wallpaper keeps showing a file nobody can reach.
-        EnsureCurrentPlayable();
-        BroadcastSnapshot();
-        BroadcastEvent("library", Json(kind));
-        UpdateTrayState();
-      });
+    if (!hwnd_) return;
+    PostPack(hwnd_, [this, kind] {
+      if (kind == "thumb") {
+        // A cached thumbnail was written. Rebuilding the playlist and streaming a full snapshot for
+        // this used to run on the UI thread up to 40 times per scan; the panel only needs to forget
+        // its "no thumbnail" markers and repaint.
+        BroadcastEvent("thumb", Json());
+        return;
+      }
+      RebuildPlaylist();
+      // Also advance when the item on screen just left the library (folder removed, file deleted,
+      // switch turned off) — otherwise the wallpaper keeps showing a file nobody can reach.
+      EnsureCurrentPlayable();
+      BroadcastSnapshot();
+      BroadcastEvent("library", Json(kind));
+      UpdateTrayState();
+    });
   });
 
   engine_ = std::make_unique<Engine>(Engine::Deps{&cfg_, &d3d_, &mounter_, &monitors_,
@@ -230,13 +237,21 @@ void HostApp::Shutdown() {
   perfTimer_ = 0;
   if (power_) power_->Stop();
   if (ipc_) ipc_->Stop();
-  if (engine_) engine_->Stop();
-  if (library_) library_->Stop();
+  const bool engineStopped = engine_ ? engine_->Stop() : true;
+  // A library worker still inside a codec owns this object's members; leak it rather than free them.
+  if (library_ && !library_->Stop()) library_.release();
   tray_.Remove();
-  mounter_.Unmount();
+  // Always give the user's wallpaper back, even if the render thread is wedged.
   RestoreUserWallpaper();
-  d3d_.Destroy();
-  ShutdownMf();
+  if (engineStopped) {
+    mounter_.Unmount();
+    d3d_.Destroy();
+    ShutdownMf();
+  } else {
+    // The render thread is still inside a decoder/present call. Releasing D3D or the media under it
+    // would crash on exit; the process is going away, so leave those objects to the OS.
+    LOGW("skipping D3D/Media Foundation teardown: the render thread did not stop");
+  }
 }
 
 bool HostApp::MountDesktop() {
@@ -252,6 +267,12 @@ bool HostApp::MountDesktop() {
   }
   const ULONGLONG failMs = GetTickCount64() - mountStart;
   LOGE("desktop mount failed after %llu ms: %s", (unsigned long long)failMs, err.c_str());
+  if (err == kRendererBusy) {
+    // The renderer is stuck in Present (driver reset/TDR): retry after the cooldown rather than
+    // replacing the user's wallpaper with a still frame because of one slow frame.
+    mountFailedAt_ = GetTickCount64();
+    return false;
+  }
   // We are about to overwrite the user's wallpaper: remember it so quitting puts it back.
   SaveUserWallpaperOnce();
   // Degrade: static wallpaper using the cached thumbnail of the current item (never a media copy).
@@ -397,7 +418,13 @@ void HostApp::StartWatching() {
 }
 
 void HostApp::StopWatching() {
-  for (auto& w : watchers_) w->Stop();
+  for (auto& w : watchers_) {
+    if (w && !w->Stop()) {
+      // Its thread is still inside ReadDirectoryChangesW: deleting the object now would free memory
+      // the thread is executing in. Leak it (the process is the lifetime limit) and move on.
+      w.release();
+    }
+  }
   watchers_.clear();
 }
 
@@ -623,15 +650,17 @@ Json HostApp::BuildSnapshot() {
       o.Set("id", it.id);
       o.Set("folderId", it.folderId);
       o.Set("name", Narrow(it.name));
-      o.Set("path", Narrow(it.path));
+      // "path" is deliberately not sent: the panel never reads it, and one absolute path per item is
+      // most of a multi-megabyte snapshot for a large library.
       o.Set("isVideo", it.isVideo);
       o.Set("enabled", it.enabled);
       o.Set("missing", it.missing);
-      const bool hasThumb = library_->HasThumb(it);
-      o.Set("hasThumb", hasThumb);
-      // The settings process runs on the same machine, so it can load the cached thumbnail file
-      // directly (no image data over the pipe).
-      if (hasThumb) o.Set("thumb", Narrow(library_->ThumbPathFor(it)));
+      // Never stat the thumbnail here. This loop runs on the UI thread for every snapshot (connect,
+      // structural edit, library notification) and a HasThumb() per item used to mean one
+      // GetFileAttributesW per item — thousands of disk round-trips that froze the tray, the timers
+      // and every pending IPC reply on a large library. The settings process reads the file directly
+      // and keeps its placeholder when the thumbnail has not been generated yet.
+      o.Set("thumb", Narrow(library_->ThumbPathFor(it)));
       items.Push(std::move(o));
     }
   }
@@ -991,12 +1020,19 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == kHealthTimerId) {
         // Explorer 重启、父窗口被销毁、窗口被别的程序 reparent 时 TaskbarCreated 不一定送达，
         // 没有这道检查桌面就会一直停在“没有壁纸”的状态。只动态等级才复挂，避免静态降级后反复重试。
-        if (IsDynamicLevel(mounter_.level()) && !mounter_.ParentAlive()) {
+        const MountLevel lvl = mounter_.level();
+        if (IsDynamicLevel(lvl) && !mounter_.ParentAlive()) {
           if (healthRetries_ < 5) {
             ++healthRetries_;
             LOGW("wallpaper host window lost (explorer restart?), remounting #%d", healthRetries_);
             RemountDesktop();
           }
+        } else if (lvl == MountLevel::None && !currentId_.empty() &&
+                   cfg_.GetSnapshot().wallpaperEnabled) {
+          // Nothing is mounted at all. A mount attempt skipped because the renderer was busy (or a
+          // shell transition) must not leave the desktop without a wallpaper until the next rotation
+          // tick: retry here, through the normal 20 s cooldown.
+          EnsureMountedIfNeeded();
         } else {
           healthRetries_ = 0;  // 正常挂载时清零，下次真的丢了还能救
         }

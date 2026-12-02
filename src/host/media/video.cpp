@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <thread>
 
 #include "common/log.h"
 #include "common/util.h"
@@ -25,6 +26,9 @@ namespace tw {
 namespace {
 
 bool g_mfStarted = false;
+// Audio sinks are torn down on throwaway threads (see AudioFeeder::Stop). MFShutdown waits briefly
+// for them so a reaper cannot walk into a shut-down Media Foundation while the process exits.
+std::atomic<int> g_reapers{0};
 
 bool HasDll(const wchar_t* name) {
   HMODULE h = LoadLibraryW(name);
@@ -97,10 +101,11 @@ bool EnsureMfStartup() {
 }
 
 void ShutdownMf() {
-  if (g_mfStarted) {
-    MFShutdown();
-    g_mfStarted = false;
-  }
+  if (!g_mfStarted) return;
+  // Give the audio reaper threads a moment: MFShutdown under a live sink call can fault.
+  for (int i = 0; i < 20 && g_reapers.load() > 0; ++i) Sleep(50);
+  MFShutdown();
+  g_mfStarted = false;
 }
 
 MediaCaps ProbeMediaCaps(D3dDevice* d3d) {
@@ -124,6 +129,17 @@ MediaCaps ProbeMediaCaps(D3dDevice* d3d) {
 }
 
 // ───────────────────────────── AudioFeeder ─────────────────────────────
+
+namespace {
+// The audio objects whose final release must never happen on the render thread: IMFMediaSink::
+// Shutdown() talks to the device driver and can block for seconds on a removed or wedged endpoint.
+struct DeadSink {
+  ComPtr<IMFStreamSink> streamSink;
+  ComPtr<IMFMediaSink> sink;
+  ComPtr<IMFActivate> activate;
+  ComPtr<IMFSourceReader> reader;
+};
+}  // namespace
 
 class AudioFeeder {
  public:
@@ -239,7 +255,10 @@ class AudioFeeder {
     if (stop_) SetEvent(stop_);
     bool exited = true;
     if (thread_) {
-      exited = WaitForSingleObject(thread_, 3000) == WAIT_OBJECT_0;
+      // 400 ms: a healthy device stops immediately. A wedged one is abandoned instead of stalling
+      // the render thread for seconds on every item switch (the old 3 s wait was visible as a
+      // frozen picture each time a video changed).
+      exited = WaitForSingleObject(thread_, 400) == WAIT_OBJECT_0;
       CloseHandle(thread_);  // legal even if the thread is still running; the thread keeps its own
       thread_ = nullptr;
     }
@@ -259,11 +278,16 @@ class AudioFeeder {
       CloseHandle(stop_);
       stop_ = nullptr;
     }
-    if (sink_) sink_->Shutdown();
-    streamSink_.reset();
-    sink_.reset();
-    activate_.reset();
-    reader_.reset();
+    // Device-facing teardown runs on its own thread: IMFMediaSink::Shutdown() can block in a driver
+    // (Bluetooth teardown, removed USB DAC, remote audio) and this is the render thread.
+    auto* dead = new DeadSink{std::move(streamSink_), std::move(sink_), std::move(activate_),
+                              std::move(reader_)};
+    ++g_reapers;
+    std::thread([dead] {
+      if (dead->sink) dead->sink->Shutdown();
+      delete dead;
+      --g_reapers;
+    }).detach();
     return true;
   }
 

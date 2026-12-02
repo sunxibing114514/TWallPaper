@@ -196,28 +196,28 @@ bool WallMounter::BuildWindows(D3dDevice& d3d, const std::vector<MonitorInfo>& m
   windows_.clear();
   windows_.reserve(monitors.size());
   for (size_t i = 0; i < monitors.size(); ++i) {
-    windows_.emplace_back();
-    auto& w = windows_.back();
-    if (!w.Create(monitors[i], layered, nodirBit) || !w.Attach(parent, insertAfter)) {
+    auto w = std::make_shared<WallWindow>();
+    if (!w->Create(monitors[i], layered, nodirBit) || !w->Attach(parent, insertAfter)) {
       if (err) *err = "window create/attach failed";
       windows_.clear();
       return false;
     }
-    if (!w.CreateSwapchain(d3d, flip)) {
+    if (!w->CreateSwapchain(d3d, flip)) {
       if (err) *err = "swapchain creation failed";
       windows_.clear();
       return false;
     }
-    if (dcomp && !w.CreateDComp(d3d)) {
+    if (dcomp && !w->CreateDComp(d3d)) {
       if (err) *err = "DirectComposition init failed";
       windows_.clear();
       return false;
     }
-    if (!w.TestFirstFrame(d3d)) {
+    if (!w->TestFirstFrame(d3d)) {
       if (err) *err = "first Present failed";
       windows_.clear();
       return false;
     }
+    windows_.push_back(std::move(w));
   }
   return !windows_.empty();
 }
@@ -236,6 +236,16 @@ bool WallMounter::MountRaised(D3dDevice& d3d, bool flip, bool dcomp, HWND parent
 }
 
 bool WallMounter::Mount(D3dDevice& d3d, const std::vector<MonitorInfo>& monitors, std::string* err) {
+  // Take the draw lock first: the render thread may be inside Present() for the windows that are
+  // about to be destroyed. Timed, because a wedged Present (driver reset, TDR in progress) would
+  // otherwise freeze the UI thread here for as long as the driver takes — the exact "everything
+  // stopped responding" state.
+  std::unique_lock<std::timed_mutex> draw(drawMu_, std::defer_lock);
+  if (!draw.try_lock_for(std::chrono::milliseconds(1500))) {
+    if (err) *err = kRendererBusy;
+    LOGW("mount skipped: the renderer has been inside Present for over 1.5 s");
+    return false;
+  }
   std::lock_guard<std::mutex> lk(mu_);
   windows_.clear();
   level_ = MountLevel::None;
@@ -306,7 +316,7 @@ bool WallMounter::MountClassic(D3dDevice& d3d, const std::vector<MonitorInfo>& m
     // Verify: ours must be a visible child that is still parented to the candidate.
     bool ok = true;
     for (auto& w : windows_) {
-      if (!IsWindowVisible(w.hwnd()) || GetParent(w.hwnd()) != cand) {
+      if (!w || !IsWindowVisible(w->hwnd()) || GetParent(w->hwnd()) != cand) {
         ok = false;
         break;
       }
@@ -324,6 +334,21 @@ bool WallMounter::MountClassic(D3dDevice& d3d, const std::vector<MonitorInfo>& m
 }
 
 void WallMounter::Unmount() {
+  // Timed: unmount is called from the UI thread (switch off, quit, remount). If the renderer is
+  // stuck inside the driver, freeze the wallpaper instead of the whole app — the windows are still
+  // destroyed by the process exit.
+  std::unique_lock<std::timed_mutex> draw(drawMu_, std::defer_lock);
+  if (!draw.try_lock_for(std::chrono::milliseconds(1500))) {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Hide them so the user's own wallpaper shows through; DestroyWindow needs the window thread and
+    // the renderer may still be presenting into them.
+    for (auto& w : windows_)
+      if (w && w->hwnd()) ShowWindow(w->hwnd(), SW_HIDE);
+    level_ = MountLevel::None;  // stop rendering into them; the handles go away with the process
+    parent_ = nullptr;
+    LOGW("unmount skipped: the renderer is wedged inside Present");
+    return;
+  }
   std::lock_guard<std::mutex> lk(mu_);
   windows_.clear();
   level_ = MountLevel::None;
@@ -335,7 +360,7 @@ bool WallMounter::ParentAlive() const {
   if (!IsDynamicLevel(level_)) return false;
   if (!parent_ || !IsWindow(parent_)) return false;
   for (const auto& w : windows_)
-    if (!w.hwnd() || GetParent(w.hwnd()) != parent_) return false;
+    if (!w || !w->hwnd() || GetParent(w->hwnd()) != parent_) return false;
   return true;
 }
 

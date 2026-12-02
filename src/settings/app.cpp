@@ -26,6 +26,7 @@ namespace {
 constexpr const wchar_t* kClass = kSettingsClass;
 constexpr UINT WM_APP_IPC = WM_APP + 60;
 constexpr UINT WM_APP_THUMB = WM_APP + 61;  // worker -> UI: decoded thumbnail pixels are ready
+constexpr UINT WM_APP_CLOSE = WM_APP + 62;  // deferred close (the button lives inside the paint pass)
 constexpr UINT_PTR kAnimTimer = 1;
 constexpr UINT_PTR kPatchTimer = 2;
 constexpr UINT_PTR kReconnectTimer = 3;
@@ -472,6 +473,15 @@ void App::OnEvent(const Json& msg) {
       CloseClipboard();
       Toast(L"配置已复制到剪贴板");
     }
+  } else if (kind == "thumb") {
+    // The Host generated a cached thumbnail. Drop the "this file has none" markers so the next paint
+    // asks the worker again, and repaint. Nothing else about the library changed.
+    for (auto it = thumbs_.begin(); it != thumbs_.end();) {
+      if (!it->second)
+        it = thumbs_.erase(it);
+      else
+        ++it;
+    }
   } else if (kind == "now_playing" || kind == "folder_state") {
     KickAnimation();
   }
@@ -530,6 +540,18 @@ float App::DrawContent(Ui& ui, float x, float y, float w) {
 void App::Paint() {
   PAINTSTRUCT ps;
   BeginPaint(hwnd_, &ps);
+  if (painting_) {
+    // Re-entered from the message loop of a dialog opened inside the pass. The dialog covers the
+    // window, so there is nothing to redraw; drawing here would BeginDraw twice on one target.
+    EndPaint(hwnd_, &ps);
+    return;
+  }
+  painting_ = true;
+  struct PaintGuard {
+    bool& flag;
+    ~PaintGuard() { flag = false; }
+  } guard{painting_};
+
   RECT rc{};
   GetClientRect(hwnd_, &rc);
   // 显卡驱动重置 / 远程桌面切换会丢掉 D2D 目标：这里重建一次，避免窗口永久空白。
@@ -617,17 +639,22 @@ void App::Paint() {
   }
   EndPaint(hwnd_, &ps);
 
-  bool idle = (GetTickCount64() - lastInput_) > 700 && pendingToast_.empty();
+  // Toast expiry is driven by the 16 ms animation timer. InvalidateRect() from inside WM_PAINT used
+  // to repaint as fast as the CPU allowed for the whole 2.6 s the snackbar was visible — one core
+  // pinned and a window that stopped answering clicks between frames.
+  if (!pendingToast_.empty() && GetTickCount64() > toastUntil_) pendingToast_.clear();
+  const bool toastUp = !pendingToast_.empty();
+  const bool idle = (GetTickCount64() - lastInput_) > 700 && !toastUp;
   if (idle && animating_) {
     animating_ = false;
     KillTimer(hwnd_, kAnimTimer);
+  } else if (toastUp && !animating_) {
+    animating_ = true;
+    SetTimer(hwnd_, kAnimTimer, 16, nullptr);
   }
-  if (!pendingToast_.empty()) {
-    if (GetTickCount64() > toastUntil_)
-      pendingToast_.clear();
-    else
-      InvalidateRect(hwnd_, nullptr, FALSE);
-  }
+
+  // Frames that arrived while a dialog pumped messages inside the pass.
+  DrainDeferred();
 }
 
 ID2D1Bitmap* App::Thumb(const std::wstring& path) {
@@ -818,8 +845,51 @@ void App::OnDrop(HDROP drop) {
 
 void App::RequestClose() {
   FlushPatches();  // never lose the last edit (e.g. a slider released during close)
+  // Deferred: the close button is hit inside the paint pass, and destroying the window while the
+  // outer frame still holds the render target and the PAINTSTRUCT leaves the process in a bad state.
+  if (closeRequested_) return;
+  closeRequested_ = true;
+  PostMessage(hwnd_, WM_APP_CLOSE, 0, 0);
+}
+
+void App::PerformClose() {
   if (state_.cfg.closeUiBehavior == "exit_all") Command("quit_host", Json::MakeObject());
   DestroyWindow(hwnd_);
+}
+
+void App::ApplyIpcText(const std::string& text) {
+  Json jmsg;
+  if (!IpcParse(text, jmsg)) return;
+  const std::string type = jmsg["type"].AsString();
+  if (type == "snapshot") {
+    OnSnapshot(jmsg);
+    KickAnimation();
+  } else if (type == "config") {
+    OnConfigOnly(jmsg["payload"]);
+  } else if (type == "welcome") {
+    state_.welcome = jmsg["payload"];
+  } else if (type == "event") {
+    OnEvent(jmsg);
+  } else if (type == "perf") {
+    state_.snapshot["perf"] = jmsg["payload"];
+    if (page_ == kPagePerformance || page_ == kPagePlayback)
+      InvalidateRect(hwnd_, nullptr, FALSE);
+  } else if (type == "ack") {
+    if (!jmsg["payload"]["ok"].AsBool(true)) Toast(L"操作失败");
+  }
+}
+
+// Runs after the paint pass has closed its D2D batch: frames held back by a modal dialog are safe
+// to apply here, when no page code is walking the state they replace.
+void App::DrainDeferred() {
+  if (deferredIpc_.empty() && !deferredThumbs_) return;
+  std::vector<std::string> frames;
+  frames.swap(deferredIpc_);
+  const bool thumbs = deferredThumbs_;
+  deferredThumbs_ = false;
+  for (const auto& f : frames) ApplyIpcText(f);
+  if (thumbs) OnThumbsDecoded();
+  InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 LRESULT CALLBACK App::WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -838,28 +908,16 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_IPC: {
       if (wp == 1) {
         auto* text = reinterpret_cast<std::string*>(lp);
-        Json jmsg;
-        if (text && IpcParse(*text, jmsg)) {
-          const std::string type = jmsg["type"].AsString();
-          if (type == "snapshot") {
-            OnSnapshot(jmsg);
-            KickAnimation();
-          } else if (type == "config") {
-            OnConfigOnly(jmsg["payload"]);
-          } else if (type == "welcome") {
-            state_.welcome = jmsg["payload"];
-          } else if (type == "event") {
-            OnEvent(jmsg);
-          } else if (type == "perf") {
-            state_.snapshot["perf"] = jmsg["payload"];
-            if (page_ == kPagePerformance || page_ == kPagePlayback)
-              InvalidateRect(h, nullptr, FALSE);
-          } else if (type == "ack") {
-            if (!jmsg["payload"]["ok"].AsBool(true)) {
-              Toast(L"操作失败");
-            }
-          }
+        if (painting_ && text) {
+          // A dialog opened from inside the paint pass is running a nested message loop. Rebuilding
+          // the snapshot here would swap state_.cfg out from under the page that is still iterating
+          // it (iterator invalidation, wild reads). Hold the frame until the pass is finished.
+          if (deferredIpc_.size() >= 16) deferredIpc_.erase(deferredIpc_.begin());
+          deferredIpc_.push_back(std::move(*text));
+          delete text;
+          return 0;
         }
+        if (text) ApplyIpcText(*text);
         delete text;
         InvalidateRect(h, nullptr, FALSE);
       } else if (wp == 2) {
@@ -876,7 +934,15 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_APP_THUMB:
+      if (painting_) {
+        deferredThumbs_ = true;  // dialog message loop; upload after the pass
+        return 0;
+      }
       OnThumbsDecoded();
+      return 0;
+    case WM_APP_CLOSE:
+      closeRequested_ = false;
+      PerformClose();
       return 0;
     case kMsgShowSettings:
       BringToFront();

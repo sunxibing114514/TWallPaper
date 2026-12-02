@@ -41,7 +41,7 @@ class Library {
   ~Library();
 
   void Start();
-  void Stop();
+  bool Stop();  // false when the worker could not be stopped; the caller must leak this object
   void RescanAsync();                            // full rescan (all enabled folders)
   void RescanFolderAsync(const std::string& id);  // one folder
   void OnFileChanged(const std::string& folderId, const std::vector<std::wstring>& paths);

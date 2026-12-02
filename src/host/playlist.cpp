@@ -1,6 +1,7 @@
 #include "playlist.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "common/log.h"
@@ -22,14 +23,22 @@ void Playlist::Rebuild(const Config& cfg, const std::vector<MediaItem>& all) {
     if (!off.empty() && off.count(it.folderId)) continue;
     items_.push_back(it);
   }
-  // Weights need the resolver; approximate from item/folder overrides here.
+  // Weights come from item/folder overrides. Look them up through maps: the nested loop this
+  // replaced was O(items x overrides), i.e. 5000 x 5000 string compares on the UI thread for a large
+  // library — a multi-second freeze on every rotation tick and every structural edit.
+  std::unordered_map<std::string, double> folderWeight;
+  folderWeight.reserve(cfg.folders.size() * 2 + 8);
+  for (const auto& f : cfg.folders)
+    if (f.ov.weight) folderWeight.emplace(f.id, *f.ov.weight);  // first entry wins, as before
+  std::unordered_map<std::string, double> itemWeight;
+  itemWeight.reserve(cfg.items.size() * 2 + 8);
+  for (const auto& ci : cfg.items)
+    if (ci.ov.weight) itemWeight.emplace(ci.id, *ci.ov.weight);
   weights_.assign(items_.size(), 1.0);
   for (size_t i = 0; i < items_.size(); ++i) {
     double w = 1.0;
-    for (const auto& fi : cfg.folders)
-      if (fi.id == items_[i].folderId && fi.ov.weight) w = *fi.ov.weight;
-    for (const auto& ci : cfg.items)
-      if (ci.id == items_[i].id && ci.ov.weight) w = *ci.ov.weight;
+    if (auto f = folderWeight.find(items_[i].folderId); f != folderWeight.end()) w = f->second;
+    if (auto c = itemWeight.find(items_[i].id); c != itemWeight.end()) w = c->second;
     weights_[i] = std::max(0.0, w);
   }
   for (const auto& it : items_) {

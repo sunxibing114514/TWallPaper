@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 
 #include "common/log.h"
 #include "common/raii.h"
@@ -164,17 +165,31 @@ void Library::Start() {
   RescanAsync();
 }
 
-void Library::Stop() {
-  if (!running_) return;
+bool Library::Stop() {
+  if (!running_) return true;
   running_ = false;
   SetEvent(stop_);
-  if (worker_.joinable()) worker_.join();
+  bool exited = true;
+  if (worker_.joinable()) {
+    // Bounded: a thumbnail/video-probe job can sit in a codec for a while, and "exit" must not wait
+    // for it. On timeout the worker (and this object) is leaked by the caller.
+    constexpr DWORD kStopWaitMs = 3000;
+    if (WaitForSingleObject(worker_.native_handle(), kStopWaitMs) == WAIT_OBJECT_0) {
+      worker_.join();
+    } else {
+      LOGW("library worker still busy after %lu ms; abandoning it", (unsigned long)kStopWaitMs);
+      worker_.detach();
+      exited = false;
+      return false;
+    }
+  }
   // Null the handles before closing them: PushTask() may still run on another thread and would
   // otherwise SetEvent() a recycled handle.
   HANDLE w = wake_, s = stop_;
   wake_ = stop_ = nullptr;
   if (w) CloseHandle(w);
   if (s) CloseHandle(s);
+  return true;
 }
 
 void Library::PushTask(std::function<void()> task) {
@@ -288,15 +303,15 @@ void Library::RefreshConfig() { ApplyConfigItems(); }
 
 void Library::ApplyConfigItems() {
   Config snap = cfg_.Snapshot();
+  // One lookup table instead of scanning every override for every item: the panel calls this on each
+  // structural edit, and 5000 items x 5000 overrides on the UI thread is a multi-second stall.
+  std::unordered_map<std::string, bool> overridden;
+  overridden.reserve(snap.items.size() * 2 + 8);
+  for (const auto& ci : snap.items) overridden.emplace(ci.id, ci.enabled);  // first entry wins
   std::lock_guard<std::mutex> lk(mu_);
   for (auto& it : items_) {
-    it.enabled = true;
-    for (const auto& ci : snap.items) {
-      if (ci.id == it.id) {
-        it.enabled = ci.enabled;
-        break;
-      }
-    }
+    auto o = overridden.find(it.id);
+    it.enabled = o == overridden.end() ? true : o->second;
   }
 }
 

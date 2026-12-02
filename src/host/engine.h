@@ -54,7 +54,10 @@ class Engine {
   ~Engine();
 
   bool Start();
-  void Stop();
+  // False when the render thread could not be stopped: a Media Foundation call (source-reader probe,
+  // hardware decoder, audio endpoint) cannot be interrupted, so the caller must not tear down D3D or
+  // release media underneath it. The process is about to exit anyway.
+  bool Stop();
 
   void SetEnabled(bool on);
   bool enabled() const { return enabled_; }

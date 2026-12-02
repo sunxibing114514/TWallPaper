@@ -57,6 +57,7 @@ class App {
   std::vector<std::wstring> PickFiles();
   void OnDrop(HDROP drop);
   void RequestClose();
+  void PerformClose();  // runs from the message loop, never from inside the paint pass
   void KickAnimation();
   void BringToFront();  // an existing window is re-activated instead of spawning a duplicate
   void ConsumeInput();  // one-shot mouse flags are cleared exactly once per paint
@@ -81,6 +82,18 @@ class App {
   Input input_{};
   ULONGLONG lastInput_ = 0;
   bool animating_ = false;
+  // A paint pass is in progress. Modal dialogs (folder picker, confirm) and the close button are
+  // reached from inside the pass, and their message loops dispatch WM_PAINT again: without this a
+  // nested pass would call BeginDraw twice on the same target and empty the clip stack under the
+  // outer frame, which left the window blank until the next resize.
+  bool painting_ = false;
+  bool closeRequested_ = false;
+  // Host frames that arrived while a modal dialog (opened from inside the paint pass) was pumping
+  // messages. Applying a snapshot there would rebuild state_.cfg while a page is iterating it.
+  std::vector<std::string> deferredIpc_;
+  bool deferredThumbs_ = false;
+  void DrainDeferred();
+  void ApplyIpcText(const std::string& text);
   bool dragging_ = false;
   POINT dragStart_{};
   RECT dragRect_{};

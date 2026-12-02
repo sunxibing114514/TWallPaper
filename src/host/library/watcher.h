@@ -15,7 +15,10 @@ class FolderWatcher {
   ~FolderWatcher() { Stop(); }
 
   bool Start(std::string folderId, std::wstring path, int debounceMs, Callback cb);
-  void Stop();
+  // False when the reader thread could not be stopped inside its bound (a dead network share can sit
+  // in ReadDirectoryChangesW/DirExists for many seconds). The handles and the object must then be
+  // left alone — the caller abandons it instead of deleting a thread's owner out from under it.
+  bool Stop();
   bool alive() const { return running_; }
   const std::string& folderId() const { return folderId_; }
 

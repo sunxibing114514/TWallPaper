@@ -3,6 +3,8 @@
 #include <dcomp.h>
 #include <dxgi1_2.h>
 
+#include <chrono>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,6 +19,10 @@ namespace tw {
 enum class MountLevel { None = 0, RaisedBlt, RaisedFlip, RaisedDComp, Classic, Static, Solid };
 const char* MountLevelName(MountLevel l);
 bool IsDynamicLevel(MountLevel l);
+// Mount() sets this as *err when it bailed out because the renderer was wedged in Present. The host
+// retries later instead of degrading to a static wallpaper (which would mean replacing the user's
+// own wallpaper because of one slow frame).
+inline constexpr const char* kRendererBusy = "renderer busy";
 
 // One desktop-attached window per monitor. Non-copyable on purpose: a copy would own the same HWND
 // and the second destructor would call DestroyWindow on a recycled handle.
@@ -102,12 +108,23 @@ class WallMounter {
     return windows_.size();
   }
 
-  // Runs `fn(WallWindow&)` for every attached window while holding the lock. The renderer must use
-  // this instead of touching the window vector, otherwise a concurrent remount invalidates it.
+  // Runs `fn(WallWindow&)` for every attached window. The window list is copied under the lock and
+  // the callback runs *without* it: a window is kept alive by the shared_ptr it was copied into, and
+  // Present() — which can block for a whole vblank, or much longer on a stalled GPU — must never
+  // hold a lock the UI thread needs for GetStatus()/ParentAlive()/Unmount().
   template <class Fn>
   void ForEachWindow(Fn&& fn) {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (auto& w : windows_) fn(w);
+    // drawMu_ is held for the whole pass: it serialises Present() against the window teardown in
+    // Mount()/Unmount(), which must never destroy a swapchain that is being presented on. It is a
+    // different lock from mu_, so GetStatus()/ParentAlive() keep answering during a frame.
+    std::lock_guard<std::timed_mutex> draw(drawMu_);
+    std::vector<std::shared_ptr<WallWindow>> copy;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      copy = windows_;
+    }
+    for (auto& w : copy)
+      if (w) fn(*w);
   }
 
  private:
@@ -119,7 +136,11 @@ class WallMounter {
                     std::string* err);
 
   mutable std::mutex mu_;
-  std::vector<WallWindow> windows_;
+  // Held while a frame is presented and while the window list is rebuilt/destroyed. Never held by
+  // the small accessors above, so a slow Present cannot stall the UI thread. Timed so a wedged
+  // Present (driver reset / TDR) cannot freeze the UI in Mount()/Unmount() either.
+  mutable std::timed_mutex drawMu_;
+  std::vector<std::shared_ptr<WallWindow>> windows_;
   std::vector<MonitorInfo> monitors_;
   MountLevel level_ = MountLevel::None;
   Topology topo_ = Topology::Unknown;

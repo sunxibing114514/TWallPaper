@@ -32,14 +32,32 @@ bool Engine::Start() {
   return true;
 }
 
-void Engine::Stop() {
-  if (!running_) return;
+bool Engine::Stop() {
+  if (!running_) return true;
   running_ = false;
   HANDLE w = wake_, s = stop_;
   wake_ = stop_ = nullptr;  // published before the close so RequestRedraw() cannot signal a dead handle
   if (w) SetEvent(w);
   if (s) SetEvent(s);
-  if (thread_.joinable()) thread_.join();
+  bool exited = true;
+  if (thread_.joinable()) {
+    // Bounded join. A single hung MF call used to keep join() waiting forever, which looked like the
+    // app refusing to close (and kept the tray icon alive after "exit").
+    constexpr DWORD kStopWaitMs = 4000;
+    if (WaitForSingleObject(thread_.native_handle(), kStopWaitMs) == WAIT_OBJECT_0) {
+      thread_.join();
+    } else {
+      LOGW("render thread still busy after %lu ms; abandoning it", (unsigned long)kStopWaitMs);
+      thread_.detach();
+      exited = false;
+    }
+  }
+  if (!exited) {
+    // The thread may still be inside the decoder or the presenter: touching the media objects, the
+    // swapchains or the wake handle now would be a use-after-free. Nothing is closed here.
+    handlesClosed_ = true;
+    return false;
+  }
   std::lock_guard<std::mutex> lk(stateMu_);
   CloseMediaLocked();
   ReleasePrevLocked();
@@ -48,6 +66,7 @@ void Engine::Stop() {
     if (s) CloseHandle(s);
     handlesClosed_ = true;
   }
+  return true;
 }
 
 // Decode/protected-content failure: ask the Host for the next item, but never spin forever when the

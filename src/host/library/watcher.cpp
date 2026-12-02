@@ -26,7 +26,11 @@ void CollectNames(BYTE* base, DWORD bytes, std::vector<std::wstring>& out) {
 }  // namespace
 
 bool FolderWatcher::Start(std::string folderId, std::wstring path, int debounceMs, Callback cb) {
-  Stop();
+  if (!Stop()) {
+    // The previous reader thread is wedged; reusing this object would hand it a second thread.
+    LOGE("watcher restart refused, previous thread is stuck: %s", Narrow(path).c_str());
+    return false;
+  }
   folderId_ = std::move(folderId);
   path_ = std::move(path);
   debounceMs_ = std::clamp(debounceMs, 200, 5000);
@@ -51,16 +55,27 @@ bool FolderWatcher::Start(std::string folderId, std::wstring path, int debounceM
   return true;
 }
 
-void FolderWatcher::Stop() {
+bool FolderWatcher::Stop() {
   running_ = false;
   if (stopEvent_) SetEvent(stopEvent_);
   if (dir_ && dir_ != INVALID_HANDLE_VALUE) CancelIoEx(dir_, nullptr);
   // Always reap the thread handle, even when the worker already exited on its own (unreachable
   // folder): otherwise every such folder leaked one handle.
+  bool exited = true;
   if (thread_) {
-    WaitForSingleObject(thread_, 1500);
-    CloseHandle(thread_);
+    exited = WaitForSingleObject(thread_, 400) == WAIT_OBJECT_0;
+    CloseHandle(thread_);  // closing a thread handle never disturbs the running thread
     thread_ = nullptr;
+  }
+  if (!exited) {
+    // Still inside ReadDirectoryChangesW or a DirExists() on a dead share. Closing dir_/ioEvent_
+    // under it is a use-after-close (the handle number is recycled and the thread signals a foreign
+    // object), so the handles are left to the process and the watcher itself is abandoned.
+    LOGW("watcher thread did not stop; abandoning %s", Narrow(path_).c_str());
+    dir_ = nullptr;
+    ioEvent_ = nullptr;
+    stopEvent_ = nullptr;
+    return false;
   }
   if (dir_) {
     CloseHandle(dir_);
@@ -74,6 +89,7 @@ void FolderWatcher::Stop() {
     CloseHandle(stopEvent_);
     stopEvent_ = nullptr;
   }
+  return true;
 }
 
 DWORD WINAPI FolderWatcher::Thunk(LPVOID p) {
