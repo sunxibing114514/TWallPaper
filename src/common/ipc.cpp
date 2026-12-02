@@ -76,10 +76,4 @@ bool IpcParse(const std::string& frame, Json& out) {
   return Json::Parse(frame, out, nullptr) && out.IsObject();
 }
 
-std::string IpcCopyData(const char* command) {
-  Json p = Json::MakeObject();
-  p.Set("name", command);
-  return IpcMake("command", p);
-}
-
 }  // namespace tw

@@ -679,7 +679,14 @@ void VideoPlayer::SeekToStart() {
   v.hVal.QuadPart = 0;
   reader_->SetCurrentPosition(GUID_NULL, v);
   PropVariantClear(&v);
-  if (clock_) clock_->Start(0);  // keep 0-based timestamps in sync after seek
+  if (clock_) {
+    // The clock paces the frames and the audio sink. Starting a clock that is already running fails
+    // with MF_E_CLOCK_STATE_E_RUNNING and leaves the old (end-of-file) time in place, which made the
+    // whole second pass play as fast as the decoder could produce frames. Stop it first so the new
+    // pass really starts from 0.
+    clock_->Stop();
+    clock_->Start(0);
+  }
 }
 
 LONGLONG VideoPlayer::ClockNow() const {

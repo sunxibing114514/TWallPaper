@@ -96,7 +96,9 @@ class HostApp {
   std::unique_ptr<Engine> engine_;
   std::unique_ptr<IpcServer> ipc_;
   std::unique_ptr<PowerMonitor> power_;
-  Importer importer_;
+  // Declared after ipc_ on purpose: it is destroyed first, so an import still finishing during
+  // teardown can never call BroadcastEvent() on an already destroyed IpcServer.
+  std::unique_ptr<Importer> importer_;
   Playlist playlist_;
   Tray tray_;
   std::vector<std::unique_ptr<FolderWatcher>> watchers_;
@@ -110,7 +112,6 @@ class HostApp {
   bool snapshotDirty_ = false;
   UINT_PTR thumbTimer_ = 0;
   int healthRetries_ = 0;  // 连续「父窗口丢失」次数，超限就停手，避免每 3 秒重建一次窗口
-  int lastSessionId_ = 0;
   bool appliedEnabled_ = false;      // last value pushed to the engine
   bool haveSavedWallpaper_ = false;  // we touched HKCU/desktop wallpaper -> must restore on exit
   std::wstring savedWallpaper_;

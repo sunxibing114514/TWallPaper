@@ -29,6 +29,10 @@ class Importer {
   // Returns false when a job is already running; the caller must report that to the UI.
   bool Start(ImportRequest req, Progress progress, Done done);
   void Cancel(const std::string& jobId);
+  // Cancels the running job and waits up to `waitMs` for the worker. False means the copy is stuck
+  // inside a driver or a dead network path: the caller must leak this object instead of destroying
+  // memory that the worker thread is still executing in.
+  bool Stop(int waitMs);
 
  private:
   void Run(ImportRequest req, Progress progress, Done done);

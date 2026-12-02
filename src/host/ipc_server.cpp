@@ -34,6 +34,9 @@ std::wstring PipeSddl() {
 }
 
 constexpr size_t kMaxQueuedFrames = 512;
+// Two threads per session: an unbounded number of local connections is a trivial way to exhaust the
+// Host's handles and threads. The settings process uses exactly one, plus one while reconnecting.
+constexpr int kMaxSessions = 8;
 
 }  // namespace
 
@@ -96,7 +99,19 @@ void IpcServer::AcceptLoop() {
                                                            nullptr)) {
     sa.lpSecurityDescriptor = sd;
   }
+  bool refusedLogged = false;
   while (running_) {
+    if (sessionCount() >= kMaxSessions) {
+      // Back off instead of creating a pipe nobody may use: clients get ERROR_PIPE_BUSY and the
+      // settings panel retries, while a flood of connections cannot multiply our threads.
+      if (!refusedLogged) {
+        LOGW("ipc session limit reached (%d), refusing new connections", kMaxSessions);
+        refusedLogged = true;
+      }
+      Sleep(200);
+      continue;
+    }
+    refusedLogged = false;
     HANDLE pipe = CreateNamedPipeW(
         name.c_str(), PIPE_ACCESS_DUPLEX,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,

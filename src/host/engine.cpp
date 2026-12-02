@@ -33,6 +33,7 @@ bool Engine::Start() {
 }
 
 bool Engine::Stop() {
+  if (stopFailed_) return false;  // the render thread is alive; never report a successful stop
   if (!running_) return true;
   running_ = false;
   HANDLE w = wake_, s = stop_;
@@ -56,6 +57,7 @@ bool Engine::Stop() {
     // The thread may still be inside the decoder or the presenter: touching the media objects, the
     // swapchains or the wake handle now would be a use-after-free. Nothing is closed here.
     handlesClosed_ = true;
+    stopFailed_ = true;
     return false;
   }
   std::lock_guard<std::mutex> lk(stateMu_);
@@ -350,7 +352,12 @@ void Engine::TickVideoLocked() {
   const int fpsCap = fpsCap_;
   if (fpsCap > 0 && lastPresentHns_ > 0) {
     const LONGLONG interval = 10000000ll / fpsCap;
-    if (ts - lastPresentHns_ < interval - 1000) {
+    // Timestamps restart at 0 when the reader loops (and after a seek), so a large negative delta
+    // does not mean "this frame is early" — it means a new pass started. Treating it as a dropped
+    // frame froze the picture for the entire second playthrough whenever an fps cap was set, while
+    // the audio kept looping.
+    const bool newPass = ts + 1000000ll < lastPresentHns_;
+    if (!newPass && ts - lastPresentHns_ < interval - 1000) {
       // Frame dropped by the fps cap: yield instead of spinning on the decode loop.
       WaitForSingleObject(wake_, 4);
       return;

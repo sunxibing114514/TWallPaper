@@ -143,6 +143,9 @@ class Engine {
 
   int failStreak_ = 0;
   bool handlesClosed_ = false;
+  // Set when the bounded join gave up: the render thread is still alive, so every later Stop() must
+  // keep reporting false instead of "stopped" (which would let the host tear D3D down under it).
+  bool stopFailed_ = false;
 
   ULONGLONG lastCpu100ns_ = 0;
   int64_t lastCpuSampleMs_ = 0;

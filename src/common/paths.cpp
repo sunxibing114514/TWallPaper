@@ -19,21 +19,40 @@ std::wstring KnownFolder(REFKNOWNFOLDERID id) {
 }
 }  // namespace
 
+// Known folders never change while the process lives, but resolving one costs a COM call into the
+// shell plus a registry lookup. ThumbPathFor() is called once per item while the snapshot is built
+// on the Host's UI thread, so resolving the same folder thousands of times per snapshot was enough
+// to make the tray, the timers and the settings panel stall on a large library.
 std::wstring AppDataDir() {
-  std::wstring base = KnownFolder(FOLDERID_RoamingAppData);
-  if (base.empty()) return L".\\data";
-  return JoinPath(base, L"TWallPaper");
+  static const std::wstring dir = [] {
+    std::wstring base = KnownFolder(FOLDERID_RoamingAppData);
+    if (base.empty()) return std::wstring(L".\\data");
+    return JoinPath(base, L"TWallPaper");
+  }();
+  return dir;
 }
 
 std::wstring LocalAppDataDir() {
-  std::wstring base = KnownFolder(FOLDERID_LocalAppData);
-  if (base.empty()) return L".\\local";
-  return JoinPath(base, L"TWallPaper");
+  static const std::wstring dir = [] {
+    std::wstring base = KnownFolder(FOLDERID_LocalAppData);
+    if (base.empty()) return std::wstring(L".\\local");
+    return JoinPath(base, L"TWallPaper");
+  }();
+  return dir;
 }
 
-std::wstring LogsDir() { return JoinPath(LocalAppDataDir(), L"logs"); }
-std::wstring ThumbsDir() { return JoinPath(LocalAppDataDir(), L"thumbs"); }
-std::wstring ConfigPath() { return JoinPath(AppDataDir(), L"config.json"); }
+std::wstring LogsDir() {
+  static const std::wstring dir = JoinPath(LocalAppDataDir(), L"logs");
+  return dir;
+}
+std::wstring ThumbsDir() {
+  static const std::wstring dir = JoinPath(LocalAppDataDir(), L"thumbs");
+  return dir;
+}
+std::wstring ConfigPath() {
+  static const std::wstring path = JoinPath(AppDataDir(), L"config.json");
+  return path;
+}
 
 bool EnsureDir(const std::wstring& path) {
   if (path.empty()) return false;

@@ -157,6 +157,10 @@ struct Parser {
     char* endp = nullptr;
     out = strtod(buf, &endp);
     if (endp != buf + n) return Fail("bad number");
+    // JSON has no Infinity/NaN. Accepting "1e999" produced inf, which Dump() then wrote out as
+    // `inf` — not valid JSON — so the next launch could no longer parse the config it had written
+    // (and AsInt() on inf was undefined behaviour).
+    if (!std::isfinite(out)) return Fail("number out of range");
     return true;
   }
   bool Value(Json& out) {

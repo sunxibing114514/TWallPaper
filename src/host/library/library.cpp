@@ -126,6 +126,13 @@ bool VideoFirstFrame(const std::wstring& path, std::vector<BYTE>& pixels, UINT& 
     }
     w = fw;
     h = fh;
+    // A thumbnail must never allocate from a frame size the container merely claims: a broken or
+    // hostile file reporting 60000x60000 would ask for ~14 GB here, on the library worker.
+    if (!PixelsWithinLimit(w, h)) {
+      b2d->Unlock2D();
+      LOGW("thumb: refusing oversized video frame %ls (%ux%u)", path.c_str(), w, h);
+      return false;
+    }
     const size_t stride = (size_t)w * 4;
     pixels.resize(stride * h);
     // MF RGB32 is bottom-up: flip rows while copying.
@@ -350,8 +357,14 @@ void Library::OnFileChanged(const std::string& folderId, const std::vector<std::
       ni.id = MakeItemId(folderId, Narrow(RelPathOf(dir, p)));
       items_.push_back(std::move(ni));
     }
-    for (auto& st : statuses_)
-      if (st.id == folderId) st.items = items_.size();
+    for (auto& st : statuses_) {
+      if (st.id != folderId) continue;
+      // Per-folder count, not the size of the whole library.
+      size_t n = 0;
+      for (const auto& it : items_)
+        if (it.folderId == folderId) ++n;
+      st.items = n;
+    }
   }
   if (notify_) notify_("library_incremental");
 }

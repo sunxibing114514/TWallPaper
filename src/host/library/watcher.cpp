@@ -1,6 +1,7 @@
 #include "watcher.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <vector>
 
 #include "common/log.h"
@@ -11,13 +12,17 @@ namespace {
 constexpr DWORD kBufSize = 64 * 1024;
 constexpr DWORD kProbeTimeoutMs = 3000;  // then confirm accessibility once
 
-// FILE_NOTIFY_INFORMATION is variable length; walk it safely.
+// FILE_NOTIFY_INFORMATION is variable length; walk it safely. Every record is validated against
+// the byte count the kernel reported, so a truncated/garbled notification cannot make us read (and
+// then store) memory past the buffer.
 void CollectNames(BYTE* base, DWORD bytes, std::vector<std::wstring>& out) {
   DWORD off = 0;
   while (off + sizeof(FILE_NOTIFY_INFORMATION) <= bytes) {
     auto* fni = reinterpret_cast<FILE_NOTIFY_INFORMATION*>(base + off);
-    if (fni->FileNameLength == 0 || fni->FileNameLength > 32768) break;
-    out.emplace_back(fni->FileName, fni->FileNameLength / sizeof(wchar_t));
+    const DWORD nameBytes = fni->FileNameLength;
+    if (nameBytes == 0 || nameBytes > 32768 || (nameBytes % sizeof(wchar_t)) != 0) break;
+    if ((size_t)off + offsetof(FILE_NOTIFY_INFORMATION, FileName) + nameBytes > (size_t)bytes) break;
+    out.emplace_back(fni->FileName, nameBytes / sizeof(wchar_t));
     if (fni->NextEntryOffset == 0) break;
     off += fni->NextEntryOffset;
     if (off >= bytes) break;
@@ -103,6 +108,15 @@ void FolderWatcher::Run() {
   ov.hEvent = ioEvent_;
   std::vector<std::wstring> pending;
   ULONGLONG due = 0;
+  // An overlapped ReadDirectoryChangesW may only be re-issued after the previous one completed.
+  // The 3 s accessibility probe used to loop back and call it again on the same OVERLAPPED while
+  // the read was still pending, which queued a second request against one buffer: notifications
+  // were delivered twice or interleaved into garbage names, and every probe leaked an outstanding
+  // kernel request until the handle was closed.
+  bool ioPending = false;
+  constexpr DWORD kNotifyFilter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                                  FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
+                                  FILE_NOTIFY_CHANGE_CREATION;
 
   auto emit = [&](bool unreachable) {
     if (cb_ && (!pending.empty() || unreachable)) {
@@ -116,22 +130,24 @@ void FolderWatcher::Run() {
   };
 
   while (running_) {
-    ResetEvent(ioEvent_);
-    ov.Offset = 0;
-    ov.OffsetHigh = 0;
-    ov.Internal = 0;
-    if (!ReadDirectoryChangesW(dir_, buf.data(), kBufSize, TRUE,
-                               FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
-                                   FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE |
-                                   FILE_NOTIFY_CHANGE_CREATION,
-                               nullptr, &ov, nullptr)) {
-      LOGW("ReadDirectoryChangesW failed %lu for %s", GetLastError(),
-           Narrow(path_).c_str());
-      emit(true);
-      break;
+    if (!ioPending) {
+      ResetEvent(ioEvent_);
+      ov = OVERLAPPED{};
+      ov.hEvent = ioEvent_;
+      // bWatchSubtree = FALSE: the scanner (Library::RescanAsync) enumerates one level only, so
+      // watching subdirectories used to add items that vanished at the next rescan — the wallpaper
+      // jumped to a file that "disappeared" seconds later.
+      if (!ReadDirectoryChangesW(dir_, buf.data(), kBufSize, FALSE, kNotifyFilter, nullptr, &ov,
+                                 nullptr)) {
+        LOGW("ReadDirectoryChangesW failed %lu for %s", GetLastError(), Narrow(path_).c_str());
+        emit(true);
+        break;
+      }
+      ioPending = true;
     }
 
-    DWORD waitMs = due ? (DWORD)std::max<LONGLONG>(0, (LONGLONG)(due - GetTickCount64())) : kProbeTimeoutMs;
+    DWORD waitMs =
+        due ? (DWORD)std::max<LONGLONG>(0, (LONGLONG)(due - GetTickCount64())) : kProbeTimeoutMs;
     HANDLE waits[2] = {stopEvent_, ioEvent_};
     DWORD w = WaitForMultipleObjects(2, waits, FALSE, waitMs);
 
@@ -139,28 +155,28 @@ void FolderWatcher::Run() {
     if (w == WAIT_OBJECT_0 + 1) {
       DWORD bytes = 0;
       if (!GetOverlappedResult(dir_, &ov, &bytes, FALSE)) {
+        ioPending = false;
         DWORD e = GetLastError();
         if (e == ERROR_OPERATION_ABORTED) break;
         LOGW("watch io error %lu on %s", e, Narrow(path_).c_str());
         emit(true);
         break;
       }
+      ioPending = false;
       CollectNames(buf.data(), bytes, pending);
       due = GetTickCount64() + debounceMs_;
       continue;
     }
-    // Timeout: either debounce expired, or the 3s accessibility probe is due.
+    // Timeout: either the debounce window expired, or the 3 s accessibility probe is due. The read
+    // stays pending across this branch; only the io-completion branch above clears `ioPending`.
     if (due && GetTickCount64() >= due) {
       emit(false);
       continue;
     }
-    if (!due) {
-      if (!DirExists(path_)) {
-        LOGW("watch target gone: %s", Narrow(path_).c_str());
-        emit(true);
-        break;
-      }
-      // Directory still there but silent: just keep waiting (no rescan, no retry storm).
+    if (!due && !DirExists(path_)) {
+      LOGW("watch target gone: %s", Narrow(path_).c_str());
+      emit(true);
+      break;
     }
   }
   emit(false);

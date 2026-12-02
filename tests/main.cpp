@@ -39,6 +39,10 @@ static void TestJson() {
   CHECK(!tw::Json::Parse("{\"a\": }", bad, &err));
   CHECK(!tw::Json::Parse("[1,2", bad, &err));
   CHECK(!tw::Json::Parse("{} trailing", bad, &err));
+  // JSON has no Infinity: accepting 1e999 let Dump() write "inf", which no parser can read back.
+  CHECK(!tw::Json::Parse("{\"a\":1e999}", bad, &err));
+  CHECK(tw::Json::Parse("{\"a\":1e308}", bad, &err));
+  CHECK(bad["a"].AsDouble() > 1e307);
 
   tw::Json esc;
   esc = tw::Json::MakeObject();

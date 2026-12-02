@@ -56,7 +56,7 @@ class IpcServer {
   std::thread accept_;
   MessageHandler onMessage_;
   ConnectHandler onConnect_;
-  bool running_ = false;
+  std::atomic<bool> running_{false};  // read by the accept/reader threads, written by Stop()
 };
 
 }  // namespace tw

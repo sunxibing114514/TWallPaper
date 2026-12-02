@@ -19,7 +19,4 @@ bool IpcReadFrame(HANDLE pipe, std::string& out);  // false on EOF / error
 std::string IpcMake(const char* type, const Json& payload, int id = 0);
 bool IpcParse(const std::string& frame, Json& out);
 
-// WM_COPYDATA payload for the five lightweight commands.
-std::string IpcCopyData(const char* command);
-
 }  // namespace tw

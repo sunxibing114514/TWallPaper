@@ -645,11 +645,11 @@ float PerformancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& ac
 float AboutPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                 float w, int page) {
   Pager p{ui, pal, st, act, x, y, w, page * 1000};
-  p.title(L"关于 TWallPaper", L"MIT 风格自用构建 · 版本 1.0.0");
+  p.title(L"关于 TWallPaper", L"MIT 风格自用构建 · 版本 1.0.1");
   const Json& caps = st.welcome["caps"];
   const Json& os = st.welcome["os"];
   std::vector<std::pair<std::wstring, std::wstring>> rows = {
-      {L"Host 版本", Utf8ToWide(st.welcome["hostVersion"].AsString("1.0.0"))},
+      {L"Host 版本", Utf8ToWide(st.welcome["hostVersion"].AsString("1.0.1"))},
       {L"系统 build", FormatW(L"%d", os["build"].AsInt(0))},
       {L"Media Foundation", caps["mf"].AsBool(true) ? L"可用" : L"不可用"},
       {L"硬件解码", caps["hwDecode"].AsBool(true) ? L"可用" : L"仅软件"},

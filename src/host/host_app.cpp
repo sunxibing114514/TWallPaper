@@ -152,6 +152,7 @@ bool HostApp::Init() {
   monitors_.Refresh();
 
   // Library first: the engine keeps the raw pointer for its whole lifetime.
+  importer_ = std::make_unique<Importer>();
   library_ = std::make_unique<Library>(cfg_, [this](const std::string& kind) {
     if (!hwnd_) return;
     PostPack(hwnd_, [this, kind] {
@@ -216,7 +217,6 @@ bool HostApp::Init() {
       [this](int sid, bool connected) {
         PostPack(hwnd_, [this, sid, connected] {
           if (connected) {
-            lastSessionId_ = sid;
             ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
             ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
             if (!perfTimer_) perfTimer_ = SetTimer(hwnd_, kPerfTimerId, 1000, nullptr);
@@ -243,6 +243,18 @@ void HostApp::Shutdown() {
   shuttingDown_ = true;
   StopUiWatchdog();
   StopWatching();
+  // A running import copies into the user's folder and reports progress through this object. Closing
+  // the app during a large copy to a slow share used to block the destructor's join() for minutes —
+  // the process looked hung and would not exit. Cancel first, wait briefly, then leak the worker if
+  // it is wedged inside the filesystem instead of freeing memory it is still using.
+  if (importer_) {
+    if (importer_->Stop(1500)) {
+      importer_.reset();
+    } else {
+      LOGW("import still running at exit; abandoning it");
+      importer_.release();
+    }
+  }
   if (saveTimer_) {
     // A drag was still being coalesced: write it out before the process goes away.
     std::string err;
@@ -510,6 +522,10 @@ void HostApp::ShowNext(bool userInitiated) {
   const auto& items = playlist_.items();
   if (items.empty()) {
     LOGW("no playable items");
+    // Forget what was playing: with currentId_ still set, the 3 s health timer treated the empty
+    // desktop as "the item is not mounted" and mounted it again, so the user's wallpaper came back
+    // only to be replaced by the stale last frame a few seconds later.
+    currentId_.clear();
     BroadcastEvent("empty_library", Json());
     // Nothing left to show: give the desktop back instead of freezing the last frame forever.
     if (mounter_.mounted() || mounter_.level() == MountLevel::Static) {
@@ -532,6 +548,9 @@ void HostApp::ShowItemById(const std::string& id, bool fade) {
   MediaItem it;
   if (!library_->Find(id, &it) || it.missing) {
     LOGW("item unavailable: %s", id.c_str());
+    // Same reasoning as the empty playlist: a dangling id makes the health timer keep a desktop
+    // mounted for a file that cannot be shown. Let the next ShowNext() pick a real one.
+    if (currentId_ == id) currentId_.clear();
     return;
   }
   currentId_ = id;
@@ -664,7 +683,7 @@ void HostApp::SetAutostartReg(bool on) {
 
 Json HostApp::BuildWelcome() {
   Json p = Json::MakeObject();
-  p.Set("hostVersion", "1.0.0");
+  p.Set("hostVersion", "1.0.1");
   p.Set("topology", TopologyName(mounter_.topology()));
   p.Set("mountLevel", MountLevelName(mounter_.level()));
   Json caps = Json::MakeObject();
@@ -900,7 +919,7 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
     ImportFiles(args["folderId"].AsString(), files, args["mode"].AsString("copy"),
                 args["conflict"].AsString("rename"));
   } else if (name == "cancel_import") {
-    importer_.Cancel(args["jobId"].AsString());
+    if (importer_) importer_->Cancel(args["jobId"].AsString());
   } else if (name == "export_config") {
     BroadcastEvent("config_export", Json(cfg_.GetSnapshot().ToJson().Dump(2)));
   } else if (name == "import_config") {
@@ -966,8 +985,9 @@ void HostApp::ImportFiles(const std::string& folderId, const std::vector<std::st
   req.mode = mode.empty() ? snap.importDefaultMode : mode;
   req.conflict = conflict.empty() ? snap.importConflictPolicy : conflict;
   for (const auto& f : utf8Files) req.files.push_back(Utf8ToWide(f));
+  if (!importer_) return;
   const std::string jobId = req.jobId;
-  if (!importer_.Start(
+  if (!importer_->Start(
           std::move(req),
       [this](const std::string& job, int done, int total, const std::wstring& file, bool ok,
              const std::string& err) {
@@ -1152,7 +1172,9 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         BroadcastEvent("thumb", Json());
         return 0;
       }
-      break;
+      // An unknown timer id (a stale WM_TIMER after a KillTimer) used to `break` out of the switch
+      // and fall off the end of a function that returns LRESULT — an undefined return value.
+      return DefWindowProcW(h, msg, wp, lp);
     case Tray::kCallbackMsg: {
       const UINT ev = LOWORD(lp);
       // NOTIFYICON_VERSION_4 (set in Tray::Add) changes the event codes the shell sends:
@@ -1216,15 +1238,22 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     }
-    case WM_SETTINGCHANGE:
-      if (wp == SPI_SETWORKAREA || (lp && (_wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"ShellState") == 0 ||
-                                           _wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"TraySettings") == 0))) {
+    case WM_SETTINGCHANGE: {
+      // lParam is a string for most settings, but a few legacy broadcasts pass a small integer
+      // resource id. Dereferencing that with _wcsicmp faults inside the message handler, i.e. it
+      // takes the whole Host down (and with it the desktop wallpaper).
+      const bool shellState =
+          lp && !IS_INTRESOURCE((ULONG_PTR)lp) &&
+          (_wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"ShellState") == 0 ||
+           _wcsicmp(reinterpret_cast<LPCWSTR>(lp), L"TraySettings") == 0);
+      if (wp == SPI_SETWORKAREA || shellState) {
         PostPack(h, [this] {
           monitors_.Refresh();
           RemountDesktop();
         });
       }
       return 0;
+    }
     case WM_DISPLAYCHANGE:
       PostPack(h, [this] {
         monitors_.Refresh();
@@ -1244,19 +1273,6 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         UpdatePowerState();
       }
       return 0;
-    case WM_COPYDATA: {
-      auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lp);
-      if (cds && cds->lpData && cds->cbData < 64 * 1024) {
-        std::string text(static_cast<const char*>(cds->lpData), cds->cbData);
-        PostPack(h, [this, text] {
-          Json j;
-          if (!IpcParse(text, j)) return;
-          const std::string name = j["payload"]["name"].AsString();
-          HandleCommand(lastSessionId_, name, j["payload"]["args"]);
-        });
-      }
-      return TRUE;
-    }
     case WM_ENDSESSION:
       if (wp) Shutdown();
       return 0;

@@ -53,6 +53,18 @@ Importer::~Importer() {
   if (th_.joinable()) th_.join();
 }
 
+bool Importer::Stop(int waitMs) {
+  cancel_ = true;
+  if (!th_.joinable()) return true;
+  if (WaitForSingleObject(th_.native_handle(), (DWORD)std::max(0, waitMs)) == WAIT_OBJECT_0) {
+    th_.join();
+    return true;
+  }
+  LOGW("importer still busy after %d ms; abandoning the worker", waitMs);
+  th_.detach();
+  return false;
+}
+
 bool Importer::Start(ImportRequest req, Progress progress, Done done) {
   if (busy_.exchange(true)) return false;
   cancel_ = false;
