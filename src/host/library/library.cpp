@@ -24,6 +24,26 @@ namespace {
 
 constexpr size_t kThumbRequestsPerScan = 40;  // bounds the background thumbnail backlog per scan
 
+// Case-insensitive key for MediaItem paths: NTFS is case-insensitive, so "C:\Pics\A.JPG" and
+// "C:\pics\a.jpg" are the same file and must map to the same item.
+struct PathHash {
+  size_t operator()(const std::wstring& s) const {
+    size_t h = 1469598103934665603ull;
+    for (wchar_t c : s) {
+      wchar_t l = c;
+      if (l >= L'A' && l <= L'Z') l = (wchar_t)(l - L'A' + L'a');
+      if (l == L'/') l = L'\\';
+      h = (h ^ (size_t)l) * 1099511628211ull;
+    }
+    return h;
+  }
+};
+struct PathEq {
+  bool operator()(const std::wstring& a, const std::wstring& b) const {
+    return a.size() == b.size() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+  }
+};
+
 std::wstring RelPathOf(const std::wstring& folder, const std::wstring& file) {
   if (file.size() > folder.size()) {
     std::wstring rel = file.substr(folder.size());
@@ -228,6 +248,12 @@ void Library::PushTask(std::function<void()> task) {
 }
 
 void Library::WorkerLoop() {
+  // This thread is where every CoCreateInstance(CLSID_WICImagingFactory) happens (GenerateThumb,
+  // WriteJpeg), but COM has to be initialised per thread and nothing did it here: on this thread those
+  // calls returned CO_E_NOTINITIALIZED, so the cached thumbnail for every image silently failed to be
+  // produced and each rescan re-queued the same 40 items. The settings window runs an identical WIC
+  // worker and does initialise an apartment, which is why its own grid looked fine.
+  const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   for (;;) {
     std::function<void()> task;
     {
@@ -254,6 +280,7 @@ void Library::WorkerLoop() {
     const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
     if (w == WAIT_FAILED || w == WAIT_OBJECT_0) break;
   }
+  if (SUCCEEDED(comHr)) CoUninitialize();
 }
 
 void Library::RescanAsync() {
@@ -357,42 +384,77 @@ void Library::OnFileChanged(const std::string& folderId, const std::vector<std::
     if (f.id == folderId) fc = &f;
   if (!fc) return;
   const std::wstring dir = Utf8ToWide(fc->path);
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& p : paths) {
-      std::wstring ext = ExtOf(p);
-      bool img = IsImageExt(ext), vid = IsVideoExt(ext);
-      auto it = std::find_if(items_.begin(), items_.end(), [&](const MediaItem& m) {
-        return _wcsicmp(m.path.c_str(), p.c_str()) == 0;
-      });
-      if (it != items_.end()) {
-        if (!FileExists(p)) {
-          it->missing = true;
-        } else {
-          it->missing = false;
-          it->size = FileSizeOf(p);
+
+  // Stat outside the lock. FileExists/FileSizeOf on a disconnected share block for seconds, and this
+  // runs on the UI thread while the render thread may be waiting for mu_ to pick the next item.
+  struct Entry {
+    std::wstring path;
+    bool exists = false;
+    uint64_t size = 0;
+  };
+  std::vector<Entry> entries;
+  entries.reserve(paths.size());
+  for (const auto& p : paths) {
+    Entry e;
+    e.path = p;
+    e.exists = FileExists(p);
+    if (e.exists) e.size = FileSizeOf(p);
+    entries.push_back(std::move(e));
+  }
+
+  std::lock_guard<std::mutex> lk(mu_);
+  // A bulk change (dropping a folder of files, an archive extraction) used to cost paths x items
+  // string compares. Map the library first when that product is large.
+  std::unordered_map<std::wstring, size_t, PathHash, PathEq> byPath;
+  const bool useMap = entries.size() > 4 && items_.size() > 64;
+  if (useMap) {
+    byPath.reserve(items_.size() * 2 + 8);
+    for (size_t i = 0; i < items_.size(); ++i) byPath.emplace(items_[i].path, i);
+  }
+  for (const auto& e : entries) {
+    size_t found = SIZE_MAX;
+    if (useMap) {
+      auto m = byPath.find(e.path);
+      if (m != byPath.end()) found = m->second;
+    } else {
+      for (size_t i = 0; i < items_.size(); ++i) {
+        if (_wcsicmp(items_[i].path.c_str(), e.path.c_str()) == 0) {
+          found = i;
+          break;
         }
-        continue;
       }
-      if (!img && !vid) continue;
-      if (!FileExists(p)) continue;
-      MediaItem ni;
-      ni.folderId = folderId;
-      ni.path = p;
-      ni.name = FileNameOf(p);
-      ni.isVideo = vid;
-      ni.size = FileSizeOf(p);
-      ni.id = MakeItemId(folderId, Narrow(RelPathOf(dir, p)));
-      items_.push_back(std::move(ni));
     }
-    for (auto& st : statuses_) {
-      if (st.id != folderId) continue;
-      // Per-folder count, not the size of the whole library.
-      size_t n = 0;
-      for (const auto& it : items_)
-        if (it.folderId == folderId) ++n;
-      st.items = n;
+    if (found != SIZE_MAX && found < items_.size()) {
+      MediaItem& it = items_[found];
+      if (!e.exists) {
+        it.missing = true;
+      } else {
+        it.missing = false;
+        it.size = e.size;
+      }
+      continue;
     }
+    std::wstring ext = ExtOf(e.path);
+    const bool img = IsImageExt(ext), vid = IsVideoExt(ext);
+    if (!img && !vid) continue;
+    if (!e.exists) continue;
+    MediaItem ni;
+    ni.folderId = folderId;
+    ni.path = e.path;
+    ni.name = FileNameOf(e.path);
+    ni.isVideo = vid;
+    ni.size = e.size;
+    ni.id = MakeItemId(folderId, Narrow(RelPathOf(dir, e.path)));
+    if (useMap) byPath.emplace(ni.path, items_.size());
+    items_.push_back(std::move(ni));
+  }
+  for (auto& st : statuses_) {
+    if (st.id != folderId) continue;
+    // Per-folder count, not the size of the whole library.
+    size_t n = 0;
+    for (const auto& it : items_)
+      if (it.folderId == folderId) ++n;
+    st.items = n;
   }
   if (notify_) notify_("library_incremental");
 }
@@ -488,19 +550,29 @@ void Library::GenerateThumb(const MediaItem& it) {
     std::vector<BYTE> pixels;
     UINT w = 0, h = 0;
     if (VideoFirstFrame(it.path, pixels, w, h)) {
-      // BGRX -> 24bppBGR in place (stride shrink), keeping top-down order.
-      std::vector<BYTE> bgr((size_t)w * 3 * h);
-      for (UINT y = 0; y < h; ++y) {
-        for (UINT x = 0; x < w; ++x) {
-          const BYTE* s = pixels.data() + ((size_t)y * w + x) * 4;
-          BYTE* d = bgr.data() + ((size_t)y * w + x) * 3;
-          d[0] = s[0];
-          d[1] = s[1];
-          d[2] = s[2];
+      // Decimate while converting: the cached thumbnail is 512 px, so packing the full frame into a
+      // second BGR buffer doubled the peak (an 8K clip meant ~230 MB held at once on the library
+      // worker). Sampling every step-th pixel brings the buffer down to a few megabytes.
+      constexpr UINT kMaxSourceDim = 1024;
+      const UINT step = std::max<UINT>(1, (std::max(w, h) + kMaxSourceDim - 1) / kMaxSourceDim);
+      const UINT ow = std::max<UINT>(1, (w + step - 1) / step);
+      const UINT oh = std::max<UINT>(1, (h + step - 1) / step);
+      std::vector<BYTE> bgr((size_t)ow * 3 * oh);
+      for (UINT y = 0; y < oh; ++y) {
+        const BYTE* srow = pixels.data() + (size_t)(y * step) * w * 4;
+        BYTE* drow = bgr.data() + (size_t)y * ow * 3;
+        for (UINT x = 0; x < ow; ++x) {
+          const BYTE* s = srow + (size_t)(x * step) * 4;
+          drow[x * 3 + 0] = s[0];
+          drow[x * 3 + 1] = s[1];
+          drow[x * 3 + 2] = s[2];
         }
       }
+      // Release the full frame before the WIC bitmap is built, so the two never coexist.
+      pixels.clear();
+      pixels.shrink_to_fit();
       ComPtr<IWICBitmap> bmp;
-      if (SUCCEEDED(wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat24bppBGR, w * 3,
+      if (SUCCEEDED(wic->CreateBitmapFromMemory(ow, oh, GUID_WICPixelFormat24bppBGR, ow * 3,
                                                 (UINT)bgr.size(), bgr.data(), bmp.put()))) {
         ok = WriteJpeg(wic.get(), bmp.get(), out, 512);
       }
@@ -529,7 +601,12 @@ void Library::PruneThumbCache() {
   if (h == INVALID_HANDLE_VALUE) return;
   do {
     uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-    entries.push_back({ThumbsDir() + L"\\" + fd.cFileName, sz, fd.ftLastAccessTime});
+    // ftLastWriteTime, not ftLastAccessTime: Windows disables last-access updates by default
+    // (NtfsDisableLastAccessUpdate), so every file reported the same ancient time and the eviction
+    // order was effectively arbitrary — the most recently generated thumbnails could be the first ones
+    // deleted. Write time moves when a thumbnail is (re)generated, which is what "recently used" means
+    // for a cache.
+    entries.push_back({ThumbsDir() + L"\\" + fd.cFileName, sz, fd.ftLastWriteTime});
     total += sz;
   } while (FindNextFileW(h, &fd));
   FindClose(h);
@@ -538,8 +615,9 @@ void Library::PruneThumbCache() {
             [](const Entry& a, const Entry& b) { return CompareFileTime(&a.at, &b.at) < 0; });
   for (const auto& e : entries) {
     if (total <= limit) break;
-    DeleteFileW(e.path.c_str());
-    total -= e.size;
+    // Only credit the bytes once the file is actually gone: counting a failed delete as freed space
+    // stopped the loop short of the limit and left the cache over budget.
+    if (DeleteFileW(e.path.c_str())) total -= e.size;
   }
   LOGI("thumb cache pruned to %llu bytes", (unsigned long long)total);
 }
