@@ -1049,25 +1049,33 @@ void HostApp::ImportFiles(const std::string& folderId, const std::vector<std::st
           std::move(req),
       [this](const std::string& job, int done, int total, const std::wstring& file, bool ok,
              const std::string& err) {
-        Json p = Json::MakeObject();
-        p.Set("jobId", job);
-        p.Set("done", done);
-        p.Set("total", total);
-        p.Set("file", Narrow(FileNameOf(file)));
-        p.Set("ok", ok);
-        p.Set("error", err);
-        BroadcastEvent("import_progress", p);
+        if (!hwnd_) return;
+        // This runs on the importer thread. Touching the IPC server or the library from here raced the
+        // UI thread, which owns both; hop onto it like the folder watcher does.
+        PostPack(hwnd_, [this, job, done, total, name = Narrow(FileNameOf(file)), ok, err] {
+          Json p = Json::MakeObject();
+          p.Set("jobId", job);
+          p.Set("done", done);
+          p.Set("total", total);
+          p.Set("file", name);
+          p.Set("ok", ok);
+          p.Set("error", err);
+          BroadcastEvent("import_progress", p);
+        });
       },
       [this, folderId](const std::string& job, int okCount, int failed) {
-        Json p = Json::MakeObject();
-        p.Set("jobId", job);
-        p.Set("ok", okCount);
-        p.Set("failed", failed);
-        BroadcastEvent("import_done", p);
-        if (library_) {
-          library_->RescanAsync();  // fallback sweep; the watcher is the primary path
-          library_->OnFileChanged(folderId, {});
-        }
+        if (!hwnd_) return;
+        PostPack(hwnd_, [this, folderId, job, okCount, failed] {
+          Json p = Json::MakeObject();
+          p.Set("jobId", job);
+          p.Set("ok", okCount);
+          p.Set("failed", failed);
+          BroadcastEvent("import_done", p);
+          if (library_) {
+            library_->RescanAsync();  // fallback sweep; the watcher is the primary path
+            library_->OnFileChanged(folderId, {});
+          }
+        });
       })) {
     BroadcastEvent("error", Json("已有导入任务在进行中，请等待完成"));
     return;

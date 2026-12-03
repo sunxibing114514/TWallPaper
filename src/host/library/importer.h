@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -35,10 +36,14 @@ class Importer {
   bool Stop(int waitMs);
 
  private:
-  void Run(ImportRequest req, Progress progress, Done done);
+  void Run(ImportRequest req, Progress progress, Done done,
+           std::shared_ptr<std::atomic<bool>> cancel);
 
   std::thread th_;
-  std::atomic<bool> cancel_{false};
+  // One token per job, shared with the worker. A single member flag could not work: Stop() may
+  // abandon a stuck job (the thread keeps running) and the next Start() would clear the very flag
+  // that abandoned job is polling, so a "canceled" import would quietly resume copying.
+  std::shared_ptr<std::atomic<bool>> cancel_ = std::make_shared<std::atomic<bool>>(false);
   std::atomic<bool> busy_{false};
   std::mutex mu_;
   std::string jobId_;

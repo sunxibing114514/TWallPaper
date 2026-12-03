@@ -49,12 +49,18 @@ bool SamePath(const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.
 }  // namespace
 
 Importer::~Importer() {
-  cancel_ = true;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    cancel_->store(true);
+  }
   if (th_.joinable()) th_.join();
 }
 
 bool Importer::Stop(int waitMs) {
-  cancel_ = true;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    cancel_->store(true);
+  }
   if (!th_.joinable()) return true;
   if (WaitForSingleObject(th_.native_handle(), (DWORD)std::max(0, waitMs)) == WAIT_OBJECT_0) {
     th_.join();
@@ -67,35 +73,46 @@ bool Importer::Stop(int waitMs) {
 
 bool Importer::Start(ImportRequest req, Progress progress, Done done) {
   if (busy_.exchange(true)) return false;
-  cancel_ = false;
+  // Fresh token per job: the worker gets its own copy and keeps it alive, so an abandoned job can
+  // neither observe nor be woken by the next job's flag.
+  auto cancel = std::make_shared<std::atomic<bool>>(false);
   {
     std::lock_guard<std::mutex> lk(mu_);
+    cancel_ = cancel;
     jobId_ = req.jobId;
   }
   if (th_.joinable()) th_.join();
   th_ = std::thread([this, req = std::move(req), progress = std::move(progress),
-                     done = std::move(done)]() mutable {
-    Run(std::move(req), std::move(progress), std::move(done));
-    busy_ = false;
+                     done = std::move(done), cancel]() mutable {
+    Run(std::move(req), std::move(progress), std::move(done), cancel);
+    // Retire only this job's own busy flag: Stop() can abandon a stuck worker, and that worker must not
+    // clear the flag of the job that replaced it (that would let a third import start while the second
+    // is still copying).
+    const bool current = [&] {
+      std::lock_guard<std::mutex> lk(mu_);
+      return cancel_ == cancel;
+    }();
+    if (current) busy_ = false;
   });
   return true;
 }
 
 void Importer::Cancel(const std::string& jobId) {
   std::lock_guard<std::mutex> lk(mu_);
-  if (jobId.empty() || jobId == jobId_) cancel_ = true;
+  if (jobId.empty() || jobId == jobId_) cancel_->store(true);
 }
 
-void Importer::Run(ImportRequest req, Progress progress, Done done) {
+void Importer::Run(ImportRequest req, Progress progress, Done done,
+                   std::shared_ptr<std::atomic<bool>> cancel) {
   int ok = 0, failed = 0;
   const int total = (int)req.files.size();
-  CopyCtx ctx{&cancel_};
+  CopyCtx ctx{cancel.get()};
   int doneCount = 0;
 
   for (const auto& src : req.files) {
     bool itemOk = false;
     std::string err;
-    if (cancel_.load()) {
+    if (cancel->load()) {
       err = "canceled";
     } else if (!FileExists(src)) {
       err = "源文件不存在";
@@ -134,7 +151,7 @@ void Importer::Run(ImportRequest req, Progress progress, Done done) {
             itemOk = true;
           } else {
             DeleteFileW(tmp.c_str());
-            err = cancel_.load() ? "canceled" : "移动失败";
+            err = cancel->load() ? "canceled" : "移动失败";
           }
         } else {  // copy: temp name then atomic rename, so cancel never leaves a half file
           if (CopyFileExW(src.c_str(), tmp.c_str(), &CopyProgress, &ctx, nullptr, 0)) {
@@ -146,7 +163,7 @@ void Importer::Run(ImportRequest req, Progress progress, Done done) {
             }
           } else {
             DeleteFileW(tmp.c_str());
-            err = cancel_.load() ? "canceled" : "复制失败";
+            err = cancel->load() ? "canceled" : "复制失败";
           }
         }
       }
@@ -154,7 +171,7 @@ void Importer::Run(ImportRequest req, Progress progress, Done done) {
     itemOk ? ++ok : ++failed;
     ++doneCount;
     if (progress) progress(req.jobId, doneCount, total, src, itemOk, err);
-    if (cancel_.load()) {
+    if (cancel->load()) {
       // Report the remaining files as canceled so the UI total stays consistent.
       for (int i = doneCount; i < total; ++i) {
         if (progress) progress(req.jobId, i + 1, total, req.files[i], false, "canceled");
