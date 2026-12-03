@@ -64,26 +64,22 @@ bool IpcServer::Start(MessageHandler onMessage, ConnectHandler onConnect) {
 
 void IpcServer::Stop() {
   running_ = false;
-  {
-    std::lock_guard<std::mutex> lk(mu_);
-    // Only *interrupt* the pending ConnectNamedPipe here; the accept thread owns the handle and is the
-    // only one that closes it. Closing it from this side raced the thread: on the paths where the
-    // accept thread had not yet published the handle it read back nullptr, and where it had, the
-    // thread closed an already-closed handle afterwards (a double close can destroy an unrelated
-    // recycled handle).
-    if (listening_) DisconnectNamedPipe(listening_);
-  }
+  // Deliberately NOT DisconnectNamedPipe() here. With an accept thread parked in ConnectNamedPipe and no
+  // client coming, DisconnectNamedPipe blocks until that pending connect completes — which never
+  // happens — and the previous version called it while holding mu_, so the accept thread could not even
+  // reach its own "running_ is false" check. That is the whole reason 退出 hung: the shutdown trace
+  // (host_app.cpp Shutdown) stops at "shutdown 5: power monitor stopped" on every run, i.e. inside
+  // this function, and it reproduced on v1.0.4 too, so the flaw predates the 1.0.5 work.
+  // The accept thread owns the handle: it wakes on the cancel below, sees running_ == false, closes the
+  // pipe itself (closing it also aborts the pending connect) and leaves.
   if (accept_.joinable()) {
-    // DisconnectNamedPipe alone does not always complete a ConnectNamedPipe that has no client yet, so
-    // the pending call is interrupted with CancelSynchronousIo. Even that can fail (seen on this
-    // machine: in a session with no Explorer the accept thread stays inside ConnectNamedPipe), and
-    // the join that used to follow was unbounded — the UI thread blocked there forever, which is the
-    // "退出点了没反应、进程不结束" symptom. Every join here is therefore bounded: the process is on its
-    // way out, so a thread that will not come back is detached and left to the OS.
     for (int i = 0; i < 100; ++i) {
       CancelSynchronousIo(accept_.native_handle());
       if (WaitForSingleObject(accept_.native_handle(), 20) == WAIT_OBJECT_0) break;
     }
+    // Bounded, because CancelSynchronousIo does not always abort a blocking ConnectNamedPipe. The
+    // process is on its way out, so a thread that will not come back is detached instead of blocking
+    // the UI thread — the same rule the importer and the render thread follow.
     JoinOrDetach(accept_, "ipc accept");
   }
 
@@ -151,21 +147,17 @@ void IpcServer::AcceptLoop() {
       continue;
     }
     {
+      // Drop the instance instead of entering a ConnectNamedPipe nobody will cancel if Stop() has
+      // already run. The handle is never published anywhere else: this thread is its only owner, which
+      // is why Stop() can cancel and join it safely.
       std::lock_guard<std::mutex> lk(mu_);
       if (!running_) {
-        // Stop() came and went while this instance was being created: it cannot have seen the handle,
-        // so this thread must drop it instead of entering a ConnectNamedPipe that nobody will cancel.
         CloseHandle(pipe);
         break;
       }
-      listening_ = pipe;
     }
     BOOL ok = ConnectNamedPipe(pipe, nullptr);
     DWORD err = ok ? 0 : GetLastError();
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      if (listening_ == pipe) listening_ = nullptr;
-    }
     if (!running_) {
       CloseHandle(pipe);  // the only close on this handle: see Stop()
       break;
