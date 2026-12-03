@@ -249,8 +249,17 @@ bool HostApp::Init() {
 void HostApp::Shutdown() {
   if (shuttingDown_) return;
   shuttingDown_ = true;
+  // One line per step, through a helper that also logs the step that never finished. Every one of
+  // these calls joins a thread or talks to the shell, and any of them can block forever in a wedged
+  // environment — in which case the log used to end at whatever the last unrelated message printed,
+  // with no way to tell which step hung. (Verified by running the shipped binary in a session with no
+  // Explorer: the window closes, the thread count drops 12 -> 9, and nothing else is ever written.)
+  int step = 0;
+  auto mark = [&step](const char* what) { LOGI("shutdown %d: %s", ++step, what); };
+  mark("begin");
   StopUiWatchdog();
   StopWatching();
+  mark("watchers stopped");
   // A running import copies into the user's folder and reports progress through this object. Closing
   // the app during a large copy to a slow share used to block the destructor's join() for minutes —
   // the process looked hung and would not exit. Cancel first, wait briefly, then leak the worker if
@@ -263,6 +272,7 @@ void HostApp::Shutdown() {
       importer_.release();
     }
   }
+  mark("importer stopped");
   if (saveTimer_) {
     // A drag was still being coalesced: write it out before the process goes away.
     std::string err;
@@ -279,23 +289,32 @@ void HostApp::Shutdown() {
   trayRetryTimer_ = 0;
   rotationTimer_ = 0;
   perfTimer_ = 0;
+  mark("timers killed");
   if (power_) power_->Stop();
+  mark("power monitor stopped");
   if (ipc_) ipc_->Stop();
+  mark("ipc server stopped");
   const bool engineStopped = engine_ ? engine_->Stop() : true;
+  mark(engineStopped ? "engine stopped" : "engine abandoned (render thread wedged)");
   // A library worker still inside a codec owns this object's members; leak it rather than free them.
   if (library_ && !library_->Stop()) library_.release();
+  mark("library stopped");
   tray_.Remove();
+  mark("tray icon removed");
   // Always give the user's wallpaper back, even if the render thread is wedged.
   RestoreUserWallpaper();
+  mark("user wallpaper restored");
   if (engineStopped) {
     mounter_.Unmount();
     d3d_.Destroy();
     ShutdownMf();
+    mark("desktop unmounted, D3D and Media Foundation released");
   } else {
     // The render thread is still inside a decoder/present call. Releasing D3D or the media under it
     // would crash on exit; the process is going away, so leave those objects to the OS.
     LOGW("skipping D3D/Media Foundation teardown: the render thread did not stop");
   }
+  mark("done");
 }
 
 // A timer cannot report a stuck UI thread — it runs on that thread. This one watches from outside:

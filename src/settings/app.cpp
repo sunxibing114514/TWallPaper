@@ -152,7 +152,10 @@ int App::Run(HINSTANCE inst, int attachPid) {
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wc.lpszClassName = kClass;
   wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-  if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return 1;
+  if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+    LOGE("window class registration failed (0x%08lx)", GetLastError());
+    return 1;
+  }
 
   // Size the window to the work area instead of a fixed 1040x760: on a scaled/remote/smaller
   // screen the fixed size is wider than the virtual screen (GetSystemMetrics(SM_CX*) is
@@ -171,7 +174,10 @@ int App::Run(HINSTANCE inst, int attachPid) {
   const int y = wa.top + std::max(0, (availH - h) / 2);
   hwnd_ = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_ACCEPTFILES, kClass, L"TWallPaper 设置",
                           WS_OVERLAPPEDWINDOW, x, y, w, h, nullptr, nullptr, inst, this);
-  if (!hwnd_) return 2;
+  if (!hwnd_) {
+    LOGE("window creation failed (0x%08lx)", GetLastError());
+    return 2;
+  }
   // GetDpiForSystem() is the DPI the session booted with, not the one of the monitor we landed on;
   // re-measure from the window and resize to the intended logical size if they differ.
   {
@@ -192,7 +198,10 @@ int App::Run(HINSTANCE inst, int attachPid) {
   ShowWindow(hwnd_, SW_SHOW);
   UpdateWindow(hwnd_);
 
-  if (!InitGraphics()) return 3;
+  if (!InitGraphics()) {
+    LOGE("graphics init failed; exiting");
+    return 3;
+  }
 
   ConnectToHost();
   StartWatchdog();
@@ -229,10 +238,15 @@ bool App::EnsureTarget(const RECT& rc) {
 }
 
 bool App::InitGraphics() {
-  if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put()))) return false;
-  if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                 reinterpret_cast<IUnknown**>(dw_.put_void()))))
+  if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d_.put()))) {
+    LOGE("Direct2D factory unavailable (0x%08lx); no settings window", GetLastError());
     return false;
+  }
+  if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                 reinterpret_cast<IUnknown**>(dw_.put_void())))) {
+    LOGE("DirectWrite factory unavailable (0x%08lx); no settings window", GetLastError());
+    return false;
+  }
   if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                               IID_PPV_ARGS(wic_.put()))))
     LOGW("WIC unavailable; thumbnails disabled");
@@ -246,12 +260,21 @@ bool App::InitGraphics() {
     if (SUCCEEDED(coll->FindFamilyName(L"Segoe UI Variable Text", &index, &exists)) && exists)
       family = L"Segoe UI Variable Text";
   }
-  if (!ui_.init(d2d_.get(), dw_.get(), family)) return false;
+  if (!ui_.init(d2d_.get(), dw_.get(), family)) {
+    LOGE("UI layer init failed; no settings window");
+    return false;
+  }
   ui_.focusId = 0;
 
   RECT rc{};
   GetClientRect(hwnd_, &rc);
-  if (!EnsureTarget(rc)) return false;
+  if (!EnsureTarget(rc)) {
+    // Everything above this line succeeded, so this is a presentation problem: a device that will
+    // not create an HWND render target (a headless session, a blocked driver, a remote desktop that
+    // never composited). It used to exit with a bare code 3 and nothing in the log.
+    LOGE("render target creation failed (0x%08lx); no settings window", GetLastError());
+    return false;
+  }
   targetRetries_ = 0;
   scale_ = dpi_ / 96.0f;
 
