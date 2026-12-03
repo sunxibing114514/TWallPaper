@@ -59,6 +59,10 @@ struct SettingsState {
   // page itself: the first click arms the button, the second (within a few seconds) commits.
   std::string removeConfirmId;
   uint64_t removeConfirmAt = 0;
+  // A folder that was just added is empty until the Host finishes scanning it. Showing "没有可用的
+  // 图片或视频" during that window reads as "the add failed", so the page says it is scanning instead.
+  std::string scanningFolderId;
+  uint64_t scanningUntil = 0;
 };
 
 struct Actions {

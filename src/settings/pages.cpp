@@ -310,7 +310,12 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
     }
   }
   if (shown == 0) {
-    ui.text({x, cy, x + w, cy + 40}, L"该文件夹内没有可用的图片或视频。", 13, pal.onSurfaceVariant);
+    // A folder that was just added is empty for a moment while the Host scans it. Saying "没有可用的
+    // 图片或视频" made a perfectly normal scan look like the add had failed.
+    const bool scanning = st.scanningFolderId == fc->id && GetTickCount64() < st.scanningUntil;
+    ui.text({x, cy, x + w, cy + 40},
+            scanning ? L"正在扫描该文件夹，媒体稍后出现…" : L"该文件夹内没有可用的图片或视频。", 13,
+            pal.onSurfaceVariant);
     cy += 44;
   } else if (col != 0) {
     cy += cell + 46 + gap;  // finish the last partial row

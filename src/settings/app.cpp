@@ -518,6 +518,9 @@ void App::OnSnapshot(Json& msg) {
         state_.selectedFolder = f.id;
         page_ = kPageFolder;
         scroll_ = 0;
+        // The grid is empty until the Host's rescan lands; say so instead of "没有可用的图片或视频".
+        state_.scanningFolderId = f.id;
+        state_.scanningUntil = GetTickCount64() + 8000;
         pendingFolderPath_.clear();
         break;
       }
