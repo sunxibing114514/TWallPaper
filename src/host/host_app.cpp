@@ -951,6 +951,13 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
   } else if (name == "relocate_folder") {
     std::string fid = args["folderId"].AsString();
     std::string path = args["path"].AsString();
+    // Same rule as add_folder: a path that is not an existing directory must not be stored. Without
+    // the check a typo (or a hostile pipe client) would park a folder reference at an arbitrary
+    // path, which the next rescan then walks and reports as missing on every snapshot.
+    if (fid.empty() || path.empty() || !DirExists(Utf8ToWide(path))) {
+      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      return;
+    }
     std::pair<std::string, std::string> reloc{fid, path};
     cfg_.Mutate(
         [](Config& c, void* u) {
