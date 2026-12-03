@@ -927,6 +927,13 @@ void App::OnDrop(HDROP drop) {
     a.Set("path", Narrow(dir));
     Command("add_folder", a);
   }
+  // A dropped folder is added exactly like a picked one, so it switches the page the same way: the
+  // folder the user just dropped is the one they want to look at. The id is assigned by the Host, so
+  // the switch happens in OnSnapshot once the config that contains the path arrives.
+  if (!dirs.empty()) {
+    pendingFolderPath_ = Narrow(dirs.front());
+    pendingFolderAt_ = GetTickCount64();
+  }
   if (!files.empty()) {
     if (state_.selectedFolder.empty()) {
       Toast(L"请先在「媒体库」选择一个目标文件夹");
