@@ -384,13 +384,26 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
     return false;
   }
 
+  // Whether the hardware path can even be attempted is known before the reader exists, and it
+  // decides how the output type is negotiated below.
+  const bool wantHw = hwAllowed && d3d.mfManager() != nullptr;
+
   ComPtr<IMFAttributes> attrs;
-  MFCreateAttributes(attrs.put(), 4);
+  MFCreateAttributes(attrs.put(), 6);
   attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hwAllowed ? TRUE : FALSE);
   attrs->SetUINT32(MF_SOURCE_READER_DISABLE_DXVA, FALSE);
   if (d3d.mfManager()) {
     attrs->SetUnknown(MF_SOURCE_READER_D3D_MANAGER, d3d.mfManager());
   }
+  // Software decode of a 4K file copies the whole frame through the CPU once per frame, which is by
+  // far the most expensive thing this program can do and the usual reason a machine without a
+  // hardware decoder reports the wallpaper as "很卡". Advanced video processing lets the source
+  // reader scale while it converts, so the same file is decoded to the capped size instead of the
+  // native one. It is only enabled when the hardware path will not be used: our own video processor
+  // does the NV12 conversion and scaling on the GPU path, and letting the reader insert a second
+  // processor there would fight it over the frame size.
+  if (!wantHw && targetHeightCap_ > 0)
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
   HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), attrs.get(), reader_.put());
   if (FAILED(hr)) {
     if (err) *err = "无法打开媒体（容器或编解码器不受支持）";
@@ -404,13 +417,42 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
     return false;
   }
 
+  // The software path can ask for a smaller frame than the file carries, so ask for the capped size.
+  // The native size has to be read before the output type is set; when it is unavailable the request
+  // is skipped and the reader keeps the native size (the fallback that always works).
+  UINT nativeW = 0, nativeH = 0;
+  {
+    ComPtr<IMFMediaType> native;
+    if (SUCCEEDED(reader_->GetNativeMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+                                              native.put())) &&
+        native)
+      MFGetAttributeSize(native.get(), MF_MT_FRAME_SIZE, &nativeW, &nativeH);
+  }
+  UINT scaledW = 0, scaledH = 0;
+  if (!wantHw && targetHeightCap_ > 0 && nativeW && nativeH &&
+      nativeH > (UINT)targetHeightCap_) {
+    const float k = (float)targetHeightCap_ / (float)nativeH;
+    scaledW = std::max(2u, (UINT)((float)nativeW * k) & ~1u);
+    scaledH = std::max(2u, (UINT)targetHeightCap_ & ~1u);
+  }
+
   // Output type: NV12 for hardware (VideoProcessor converts), RGB32 for software.
-  DXGI_FORMAT wantFmt = hwAllowed && d3d.mfManager() ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
+  DXGI_FORMAT wantFmt = wantHw ? DXGI_FORMAT_NV12 : DXGI_FORMAT_B8G8R8A8_UNORM;
   ComPtr<IMFMediaType> outType;
   MFCreateMediaType(outType.put());
   outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-  outType->SetGUID(MF_MT_SUBTYPE, hwAllowed && d3d.mfManager() ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+  outType->SetGUID(MF_MT_SUBTYPE, wantHw ? MFVideoFormat_NV12 : MFVideoFormat_RGB32);
+  // A no-op for NV12 (the decoder's size must match the DXVA surface); only set for the software
+  // path, where the reader's own processor can scale.
+  const bool sizeRequested = scaledW && scaledH;
+  if (sizeRequested) MFSetAttributeSize(outType.get(), MF_MT_FRAME_SIZE, scaledW, scaledH);
   hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
+  if (FAILED(hr) && sizeRequested) {
+    // Some decoders refuse a size change: keep the native frame rather than failing to play.
+    LOGW("scaled RGB32 output refused (0x%08lx), using the native frame size", (unsigned long)hr);
+    outType->DeleteItem(MF_MT_FRAME_SIZE);
+    hr = reader_->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, outType.get());
+  }
   if (FAILED(hr) && wantFmt == DXGI_FORMAT_NV12) {
     LOGW("NV12 output unavailable, falling back to RGB32");
     outType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
@@ -440,6 +482,8 @@ bool VideoPlayer::Open(D3dDevice& d3d, const std::wstring& path, int targetHeigh
     if (!w || !h) MFGetAttributeSize(outType.get(), MF_MT_FRAME_SIZE, &w, &h);
     inW_ = w ? w : 1920;
     inH_ = h ? h : 1080;
+    if (sizeRequested && (w != scaledW || h != scaledH))
+      LOGW("reader kept %ux%u (asked for %ux%u)", w, h, scaledW, scaledH);
   }
   if (!inW_ || !inH_) {
     inW_ = 1920;

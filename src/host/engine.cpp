@@ -249,6 +249,12 @@ bool Engine::LoadItem(const MediaItem& item, bool fade) {
     }
     hwMode_ = p->hardware();
     decodeMode_ = p->hardware() ? "hardware" : "software";
+    if (!p->hardware()) {
+      // Software decode is the usual reason a big video stutters; say so with the numbers so the
+      // log explains it instead of leaving "很卡" unattributed. The 画质上限 setting is the fix.
+      LOGW("software decode %ux%u (no hardware decoder for this file); lower 画质上限 if it stutters",
+           p->width(), p->height());
+    }
     player_ = std::move(p);
   } else {
     std::string err;
