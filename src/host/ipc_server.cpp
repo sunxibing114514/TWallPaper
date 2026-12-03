@@ -51,10 +51,8 @@ void JoinOrDetach(std::thread& t, const char* what) {
   t.detach();
 }
 
-// A named-pipe instance in flight: the accept thread blocks in ConnectNamedPipe on it, and Stop()
-// has to be able to abort that from the outside. Closing the handle is what aborts it, so ownership
-// has to be explicit — both sides closing it would be a double close, and neither closing it leaves
-// Stop() blocked forever.
+}  // namespace
+
 struct Instance {
   HANDLE pipe = nullptr;
   std::atomic<bool> owner{true};  // true while the accept thread is still responsible for the handle
@@ -63,11 +61,9 @@ struct Instance {
 // Claim responsibility for closing the instance handle. Returns true when the caller is now the owner
 // and must CloseHandle(inst->pipe). Only one side can win the exchange, which is what keeps a
 // listen instance from being closed twice — or not at all — when Stop() races a connect.
-bool ClaimInstance(std::shared_ptr<Instance>& inst) {
+static bool ClaimInstance(std::shared_ptr<Instance>& inst) {
   return inst && inst->owner.exchange(false);
 }
-
-}  // namespace
 
 bool IpcServer::Start(MessageHandler onMessage, ConnectHandler onConnect) {
   Stop();

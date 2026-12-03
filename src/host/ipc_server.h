@@ -14,6 +14,12 @@
 
 namespace tw {
 
+// One listen instance in flight: the accept thread blocks in ConnectNamedPipe on it, and Stop() has
+// to be able to abort that from the outside. Closing the handle is what aborts it, so ownership of the
+// handle has to be explicit (see Instance::owner in ipc_server.cpp). Declared here because the server
+// holds one as a member; defined in the .cpp.
+struct Instance;
+
 // Duplex named-pipe server (Host side). Frames: 4-byte LE length + UTF-8 JSON.
 // Every session has its own writer thread: Broadcast() only enqueues, so a stalled or hung settings
 // process can never block the Host's UI thread (which would freeze wallpaper rotation and the tray).
