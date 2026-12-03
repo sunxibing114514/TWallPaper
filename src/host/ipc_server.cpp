@@ -75,17 +75,18 @@ bool IpcServer::Start(MessageHandler onMessage, ConnectHandler onConnect) {
 }
 
 void IpcServer::Stop() {
+  // Every step is logged. A shutdown that never finishes is far worse than one that is slow, and
+  // "the log stops at such-and-such line" is the only diagnostic a wedged process can give us: this
+  // trace is what located the hang inside this function in the first place.
+  LOGI("ipc stop: begin");
   running_ = false;
-  // Deliberately NOT DisconnectNamedPipe() here. With an accept thread parked in ConnectNamedPipe and no
-  // client coming, DisconnectNamedPipe blocks until that pending connect completes — which never
-  // happens — and the previous version called it while holding mu_, so the accept thread could not even
-  // reach its own "running_ is false" check. That is the whole reason 退出 hung: the shutdown trace
-  // (host_app.cpp Shutdown) stops at "shutdown 5: power monitor stopped" on every run, i.e. inside
-  // this function, and it reproduced on v1.0.4 too, so the flaw predates the 1.0.5 work.
-  // Instead of cancelling: take the parked instance and close it. Closing a pipe aborts its pending
-  // ConnectNamedPipe deterministically, which the CancelSynchronousIo loop below does not reliably do,
-  // so the accept thread wakes, sees running_ == false and returns. No thread is ever detached and
-  // nothing is closed twice: Instance::owner is the single arbiter of who closes the handle.
+  // Deliberately NOT DisconnectNamedPipe() here: with the accept thread parked in ConnectNamedPipe and
+  // no client coming, DisconnectNamedPipe waits for that pending connect to complete, which never
+  // happens, and it was called while holding mu_, so the accept thread could not even reach its own
+  // "running_ is false" check. That was the reason 退出 hung on every build through 1.0.5.
+  // Instead, take the parked instance and close it. Closing a pipe aborts its pending ConnectNamedPipe
+  // deterministically, so the accept thread wakes, sees running_ == false and returns. No thread is
+  // ever detached and nothing is closed twice: Instance::owner is the single arbiter.
   {
     std::shared_ptr<Instance> inst;
     {
@@ -95,11 +96,12 @@ void IpcServer::Stop() {
     }
     if (inst) {
       if (ClaimInstance(inst)) {
-        CloseHandle(inst->pipe);   // Stop() took it: the pending connect is aborted, nothing to accept
+        CloseHandle(inst->pipe);  // Stop() took it: the pending connect is aborted, nothing to accept
         inst->pipe = nullptr;
       }
     }
   }
+  LOGI("ipc stop: parked instance closed");
   if (accept_.joinable()) {
     for (int i = 0; i < 100; ++i) {
       CancelSynchronousIo(accept_.native_handle());
@@ -109,14 +111,17 @@ void IpcServer::Stop() {
     // which is the same rule the importer and the render thread already follow.
     JoinOrDetach(accept_, "ipc accept");
   }
-
+  LOGI("ipc stop: accept thread joined");
   std::map<int, std::shared_ptr<Session>> copy;
   {
     std::lock_guard<std::mutex> lk(mu_);
     copy.swap(sessions_);
   }
+  LOGI("ipc stop: tearing down %zu session(s)", copy.size());
   for (auto& kv : copy) {
     auto& s = *kv.second;
+    LOGI("ipc stop: session %d (reader=%d writer=%d)", kv.first, (int)s.reader.joinable(),
+         (int)s.writer.joinable());
     s.dead = true;
     if (s.stopEvent) SetEvent(s.stopEvent);
     if (s.pipe) CancelIoEx(s.pipe, nullptr);
@@ -139,6 +144,7 @@ void IpcServer::Stop() {
       s.startEvent = nullptr;
     }
   }
+  LOGI("ipc stop: done");
 }
 
 void IpcServer::AcceptLoop() {
