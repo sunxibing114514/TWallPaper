@@ -14,6 +14,7 @@
 #include "common/util.h"
 #include "common/window_msg.h"
 #include "common/win_version.h"
+#include "common/version.h"
 
 namespace tw {
 namespace {
@@ -733,7 +734,7 @@ void HostApp::SetAutostartReg(bool on) {
 
 Json HostApp::BuildWelcome() {
   Json p = Json::MakeObject();
-  p.Set("hostVersion", "1.0.2");
+  p.Set("hostVersion", TW_VERSION);
   p.Set("topology", TopologyName(mounter_.topology()));
   p.Set("mountLevel", MountLevelName(mounter_.level()));
   Json caps = Json::MakeObject();

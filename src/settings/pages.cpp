@@ -1,6 +1,7 @@
 #include "pages.h"
 
 #include <algorithm>
+#include <string>
 #include <cstdio>
 #include <cwchar>
 #include <iterator>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include "common/util.h"
+#include "common/version.h"
 #include "common/window_msg.h"
 
 namespace tw {
@@ -154,7 +156,12 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
     return p.y - y;
   }
 
-  for (const auto& f : st.cfg.folders) {
+  // Iterate a copy: act.patch() applies the patch to the local config immediately (so the widgets
+  // above and below this row see the new value on the very next frame), and that replaces
+  // st.cfg.folders wholesale. Iterating the real vector leaves this loop's iterator dangling the
+  // moment a toggle or a remove button is clicked.
+  const std::vector<FolderCfg> folders = st.cfg.folders;
+  for (const auto& f : folders) {
     Rect card{x, p.y, x + w, p.y + 104};
     ui.card(card);
     std::wstring path = Utf8ToWide(f.path);
@@ -190,10 +197,10 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
       st.selectedFolder = f.id;
       // Posted, not called: a file dialog is modal and runs a nested message loop. Opening it here
       // would put that loop inside the paint pass (see kMsgPickFolder).
-      PostMessage(act.hwnd, tw::kMsgPickFiles, 0, (LPARAM)&f.id);
+      PostMessage(act.hwnd, tw::kMsgPickFiles, 0, (LPARAM)new std::string(f.id));
     }
     if (ui.button(p.id(), btn3, L"重新定位", BtnStyle::Text)) {
-      PostMessage(act.hwnd, tw::kMsgRelocateFolder, 0, (LPARAM)&f.id);
+      PostMessage(act.hwnd, tw::kMsgRelocateFolder, 0, (LPARAM)new std::string(f.id));
     }
     if (ui.button(p.id(), btn4, armed ? L"确认移除" : L"移除", BtnStyle::Text)) {
       if (armed) {
@@ -224,10 +231,19 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
   p.y += 40;
   p.title(FolderLabel(st, st.selectedFolder), L"单项开关与覆盖设置（优先级：单项 > 文件夹 > 全局）");
 
-  const FolderCfg* fc = nullptr;
-  for (const auto& f : st.cfg.folders)
-    if (f.id == st.selectedFolder) fc = &f;
-  if (!fc) {
+  // A copy, not a pointer into st.cfg.folders: act.patch() applies the patch to the local config
+  // immediately, and that rebuilds the folders vector. Everything below (the id, the overrides read
+  // after the fit-mode segment closed the patch, the scanning check) would otherwise read freed
+  // memory the moment the user flipped any switch on this page.
+  FolderCfg fc;
+  bool found = false;
+  for (const auto& f : st.cfg.folders) {
+    if (f.id == st.selectedFolder) {
+      fc = f;
+      found = true;
+    }
+  }
+  if (!found) {
     p.note(L"未选择文件夹。");
     return p.y - y;
   }
@@ -241,7 +257,7 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
   // Walk this folder's slice of the library only (index built once per snapshot) instead of the
   // whole library with a string compare and an allocation per item on every frame.
   const auto* allItems = st.snapshot["items"].arrayPtr();
-  const std::vector<size_t>* mine = allItems ? st.ItemsFor(fc->id) : nullptr;
+  const std::vector<size_t>* mine = allItems ? st.ItemsFor(fc.id) : nullptr;
   if (allItems && mine) {
     for (size_t idx : *mine) {
       if (idx >= allItems->size()) continue;
@@ -298,7 +314,7 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
   if (shown == 0) {
     // A folder that was just added is empty for a moment while the Host scans it. Saying "没有可用的
     // 图片或视频" made a perfectly normal scan look like the add had failed.
-    const bool scanning = st.scanningFolderId == fc->id && GetTickCount64() < st.scanningUntil;
+    const bool scanning = st.scanningFolderId == fc.id && GetTickCount64() < st.scanningUntil;
     ui.text({x, cy, x + w, cy + 40},
             scanning ? L"正在扫描该文件夹，媒体稍后出现…" : L"该文件夹内没有可用的图片或视频。", 13,
             pal.onSurfaceVariant);
@@ -313,22 +329,22 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
 
   p.section(L"文件夹级覆盖");
   int fitSel = 0;
-  std::string fitVal = fc->ov.fitMode.value_or(st.cfg.playback.fitMode);
+  std::string fitVal = fc.ov.fitMode.value_or(st.cfg.playback.fitMode);
   fitSel = IndexOf(NormalizeFitMode(fitVal), kFitValues, 5);
   std::vector<std::wstring> fits(std::begin(kFitLabels), std::end(kFitLabels));
   Rect segRow = p.row(66);
   ui.text({segRow.l, segRow.t, segRow.r, segRow.t + 22}, L"显示模式", 14, pal.onSurface);
   int nsel = ui.segmented(p.id(), {segRow.l, segRow.t + 22, segRow.r, segRow.t + 62}, fits, fitSel);
   if (nsel != fitSel)
-    act.patch(MakePatch({"folders", fc->id, "overrides", "fitMode"},
+    act.patch(MakePatch({"folders", fc.id, "overrides", "fitMode"},
                         Json(std::string(kFitValues[nsel]))));
 
-  bool mute = fc->ov.mute.value_or(st.cfg.playback.mute);
+  bool mute = fc.ov.mute.value_or(st.cfg.playback.mute);
   p.switchRow(L"静音", L"覆盖全局静音设置", mute,
-              {"folders", fc->id, "overrides", "mute"});
+              {"folders", fc.id, "overrides", "mute"});
 
-  float weight = (float)fc->ov.weight.value_or(1.0);
-  p.sliderRow(L"轮播权重", weight, 0.0f, 5.0f, L"x", {"folders", fc->id, "overrides", "weight"});
+  float weight = (float)fc.ov.weight.value_or(1.0);
+  p.sliderRow(L"轮播权重", weight, 0.0f, 5.0f, L"x", {"folders", fc.id, "overrides", "weight"});
   return p.y - y;
 }
 
@@ -635,11 +651,11 @@ float PerformancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& ac
 float AboutPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                 float w, int page) {
   Pager p{ui, pal, st, act, x, y, w, page * 1000};
-  p.title(L"关于 TWallPaper", L"MIT 风格自用构建 · 版本 1.0.2");
+  p.title(L"关于 TWallPaper", L"MIT 风格自用构建 · 版本 " TW_VERSION_W);
   const Json& caps = st.welcome["caps"];
   const Json& os = st.welcome["os"];
   std::vector<std::pair<std::wstring, std::wstring>> rows = {
-      {L"Host 版本", Utf8ToWide(st.welcome["hostVersion"].AsString("1.0.2"))},
+      {L"Host 版本", Utf8ToWide(st.welcome["hostVersion"].AsString(TW_VERSION))},
       {L"系统 build", FormatW(L"%d", os["build"].AsInt(0))},
       {L"Media Foundation", caps["mf"].AsBool(true) ? L"可用" : L"不可用"},
       {L"硬件解码", caps["hwDecode"].AsBool(true) ? L"可用" : L"仅软件"},

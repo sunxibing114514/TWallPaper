@@ -1,8 +1,13 @@
+// Version stamp for both binaries. The numbers live in src/common/version.h so that the resource and
+// the strings the UI reports cannot drift apart.
 #include <windows.h>
+// Relative on purpose: rc.exe resolves it against this file, so the resource build does not depend on
+// the C++ include path being propagated to the resource compiler.
+#include "../src/common/version.h"
 
 VS_VERSION_INFO VERSIONINFO
-  FILEVERSION     1,0,2,0
-  PRODUCTVERSION  1,0,2,0
+  FILEVERSION     TW_VERSION_MAJOR,TW_VERSION_MINOR,TW_VERSION_PATCH,0
+  PRODUCTVERSION  TW_VERSION_MAJOR,TW_VERSION_MINOR,TW_VERSION_PATCH,0
   FILEFLAGSMASK   0x3fL
 #ifdef _DEBUG
   FILEFLAGS       0x1L
@@ -19,11 +24,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName",      "TWallPaper"
       VALUE "FileDescription",  "TWallPaper"
-      VALUE "FileVersion",      "1.0.2.0"
+      VALUE "FileVersion",      TW_VERSION_FILE
       VALUE "InternalName",     "TWallPaper"
       VALUE "OriginalFilename", "TWallPaper.exe"
       VALUE "ProductName",      "TWallPaper"
-      VALUE "ProductVersion",   "1.0.2.0"
+      VALUE "ProductVersion",   TW_VERSION_FILE
       VALUE "LegalCopyright",   "Copyright (c) 2026"
     END
   END

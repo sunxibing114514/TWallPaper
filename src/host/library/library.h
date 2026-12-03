@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -78,7 +79,14 @@ class Library {
   std::thread worker_;
   HANDLE wake_ = nullptr;
   HANDLE stop_ = nullptr;
-  bool running_ = false;
+  // Both are touched by the UI thread (Start/Stop/PushTask) and by the worker (WorkerLoop's wait and
+  // exit paths). Plain bools here raced: Stop() wrote running_ while PushTask read it under the lock,
+  // and the worker's "stop signalled" check could miss the update entirely.
+  std::atomic<bool> running_{false};
+  // Set once the bounded stop gave up and detached the worker. The worker is still alive and still
+  // owns this object's members, so the caller must never free it — and a second Stop() must keep
+  // reporting failure instead of "stopped".
+  std::atomic<bool> abandoned_{false};
 };
 
 }  // namespace tw

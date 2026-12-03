@@ -134,6 +134,8 @@ class WallMounter {
   bool BuildWindows(D3dDevice& d3d, const std::vector<MonitorInfo>& monitors, bool layered,
                     bool nodirBit, bool flip, bool dcomp, HWND parent, HWND insertAfter,
                     std::string* err);
+  // Puts the shell's layer ordering back after our windows go away. See the definition.
+  void RestoreDesktopLocked();
 
   mutable std::mutex mu_;
   // Held while a frame is presented and while the window list is rebuilt/destroyed. Never held by

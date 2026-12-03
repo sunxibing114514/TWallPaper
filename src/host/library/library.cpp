@@ -165,6 +165,14 @@ void Library::Start() {
   if (running_) return;
   wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!wake_ || !stop_) {
+    // Without both handles the worker would wait on NULL and spin at 100% CPU forever.
+    LOGE("library event creation failed %lu", GetLastError());
+    if (wake_) CloseHandle(wake_);
+    if (stop_) CloseHandle(stop_);
+    wake_ = stop_ = nullptr;
+    return;
+  }
   running_ = true;
   worker_ = std::thread([this] { WorkerLoop(); });
   EnsureDir(ThumbsDir());
@@ -173,9 +181,17 @@ void Library::Start() {
 }
 
 bool Library::Stop() {
-  if (!running_) return true;
-  running_ = false;
-  SetEvent(stop_);
+  // A worker that was already abandoned is still running and still owns every member below; there is
+  // nothing safe left to do here, and reporting success would let the caller free memory in use.
+  if (abandoned_) return false;
+  if (!running_.exchange(false)) return true;
+  {
+    // Under the lock: PushTask() re-reads wake_ there, and it must never see a handle that this
+    // function has already closed (the number is recycled and SetEvent would hit a foreign object).
+    std::lock_guard<std::mutex> lk(mu_);
+    if (stop_) SetEvent(stop_);
+    if (wake_) SetEvent(wake_);
+  }
   bool exited = true;
   if (worker_.joinable()) {
     // Bounded: a thumbnail/video-probe job can sit in a codec for a while, and "exit" must not wait
@@ -186,26 +202,29 @@ bool Library::Stop() {
     } else {
       LOGW("library worker still busy after %lu ms; abandoning it", (unsigned long)kStopWaitMs);
       worker_.detach();
-      exited = false;
+      abandoned_ = true;
       return false;
     }
   }
-  // Null the handles before closing them: PushTask() may still run on another thread and would
-  // otherwise SetEvent() a recycled handle.
-  HANDLE w = wake_, s = stop_;
-  wake_ = stop_ = nullptr;
-  if (w) CloseHandle(w);
-  if (s) CloseHandle(s);
+  // Null the handles before closing them, still under the lock: PushTask() may run on another thread
+  // and would otherwise SetEvent() a recycled handle.
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    HANDLE w = wake_, s = stop_;
+    wake_ = stop_ = nullptr;
+    if (w) CloseHandle(w);
+    if (s) CloseHandle(s);
+  }
   return true;
 }
 
 void Library::PushTask(std::function<void()> task) {
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!running_) return;
+    if (!running_ || !wake_) return;
     tasks_.push_back(std::move(task));
+    SetEvent(wake_);  // signalled under the lock, so Stop() cannot close it first
   }
-  if (wake_) SetEvent(wake_);
 }
 
 void Library::WorkerLoop() {
@@ -217,14 +236,23 @@ void Library::WorkerLoop() {
         task = std::move(tasks_.front());
         tasks_.erase(tasks_.begin());
       }
+      // The stop handle is read under the same lock Stop() closes it under.
+      if (!task && !running_) break;
+      if (!task && stop_ && WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) break;
     }
     if (task) {
       task();
       continue;
     }
-    HANDLE waits[2] = {stop_, wake_};
-    WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-    if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) break;
+    HANDLE waits[2];
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (!stop_ || !wake_) break;  // Stop() is tearing the handles down
+      waits[0] = stop_;
+      waits[1] = wake_;
+    }
+    const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+    if (w == WAIT_FAILED || w == WAIT_OBJECT_0) break;
   }
 }
 

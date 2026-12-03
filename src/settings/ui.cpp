@@ -15,7 +15,12 @@ bool Ui::init(ID2D1Factory* d2d, IDWriteFactory* dw, const std::wstring& fontFam
   d2d_ = d2d;
   dw_ = dw;
   font_ = fontFamily;
+  // resetFormatCache() now also (re)creates baseFmt_; drop that one before overwriting the pointer.
   resetFormatCache();
+  if (baseFmt_) {
+    baseFmt_->Release();
+    baseFmt_ = nullptr;
+  }
   if (FAILED(dw_->CreateTextFormat(font_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 14.0f,
                                    L"zh-CN", &baseFmt_)))
@@ -25,9 +30,12 @@ bool Ui::init(ID2D1Factory* d2d, IDWriteFactory* dw, const std::wstring& fontFam
 
 void Ui::begin(ID2D1HwndRenderTarget* rt, const Palette& pal, Input in, float dt, float scale) {
   // Brushes belong to the target they were created on; a recreated target (driver reset, DPI move)
-  // would otherwise be handed a brush from the old one and every draw would fail.
-  if (rt != rt_) brush_.reset();
+  // would otherwise be handed a brush from the old one and every draw would fail. Comparing the
+  // pointer alone is not enough: the old target is released first, so a fresh one is routinely
+  // allocated at the same address (ABA), the comparison matches, and the stale brush survives.
+  if (rt != rt_ || targetGen_ != boundGen_) brush_.reset();
   rt_ = rt;
+  boundGen_ = targetGen_;
   pal_ = pal;
   in_ = in;
   dt_ = dt > 0 ? std::min(dt, 0.05f) : 0.016f;
@@ -59,6 +67,14 @@ void Ui::resetFormatCache() {
   if (baseFmt_) {
     baseFmt_->Release();
     baseFmt_ = nullptr;
+  }
+  // baseFmt_ is the fallback format() hands out when CreateTextFormat fails, and textW() bails out
+  // entirely without it. Only init() used to create it, so the WM_DPICHANGED path — which calls this
+  // to rebuild device-independent formats at the new scale — left it null for the rest of the
+  // session: every label stopped being ellipsized and tooltips collapsed to their minimum width.
+  if (dw_) {
+    dw_->CreateTextFormat(font_.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                          DWRITE_FONT_STRETCH_NORMAL, 14.0f, L"zh-CN", &baseFmt_);
   }
 }
 

@@ -33,12 +33,16 @@ bool IsExplorerWindow(HWND hwnd) {
   if (!pid) return false;
   // Compare against the shell's process image name (cheap, cached by the OS).
   HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-  if (!h) return true;  // cannot query (protected): assume shell, structural checks still apply
+  // A failure here is not proof that this is the shell. The mount path uses this to pick the window it
+  // parents a full-screen surface into, so an unverifiable "WorkerW" must be rejected rather than
+  // trusted: the structural checks below only prove the window has the right shape, not that it is the
+  // desktop.
+  if (!h) return false;
   wchar_t path[MAX_PATH] = {0};
   DWORD n = (DWORD)_countof(path);
   bool ok = QueryFullProcessImageNameW(h, 0, path, &n) != FALSE;
   CloseHandle(h);
-  if (!ok) return true;
+  if (!ok) return false;
   return EndsWithNoCase(std::wstring_view(path, n), L"explorer.exe");
 }
 

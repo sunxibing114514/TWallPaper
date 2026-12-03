@@ -1,6 +1,7 @@
 #include "ipc_client.h"
 
 #include "common/ipc.h"
+#include "common/version.h"
 #include "common/log.h"
 
 namespace tw {
@@ -59,7 +60,21 @@ void IpcClient::Close() {
   // Cancel the pending ReadFile/WriteFile before touching the handle: the threads must be out of the
   // pipe before it is closed, otherwise a late read lands on a recycled handle.
   if (h) CancelIoEx(h, nullptr);
-  if (reader_.joinable()) reader_.join();
+  bool readerExited = true;
+  if (reader_.joinable()) {
+    // Bounded, like the writer below — and here the race is worse. CancelIoEx only cancels I/O that is
+    // already pending: if the reader thread had passed its closing_ check but had not issued ReadFile
+    // yet, the cancel hits nothing, and an unbounded join() would then wait on a read that never
+    // returns while the Host sits idle. That froze the whole settings window on every disconnect.
+    if (WaitForSingleObject(reader_.native_handle(), 1500) == WAIT_OBJECT_0) {
+      reader_.join();
+    } else {
+      LOGW("ipc reader still blocked; abandoning the pipe");
+      CancelIoEx(h, nullptr);  // the read may have been issued just after the first cancel
+      reader_.detach();
+      readerExited = false;
+    }
+  }
   bool writerExited = true;
   if (writer_.joinable()) {
     // Bounded: a write that raced the cancel can still be sitting in a wedged Host. Never block the
@@ -73,8 +88,8 @@ void IpcClient::Close() {
     }
   }
   std::lock_guard<std::mutex> lk(mu_);
-  if (!writerExited) {
-    // Leaked on purpose: the writer thread may still be inside WriteFile on this handle. closing_
+  if (!writerExited || !readerExited) {
+    // Leaked on purpose: a thread may still be inside ReadFile/WriteFile on this handle. closing_
     // stays true so it exits at the first opportunity instead of touching a dead Host.
     pipe_ = nullptr;
     return;
@@ -165,7 +180,7 @@ void IpcClient::Hello() {
   Json p = Json::MakeObject();
   p.Set("proto", 1);
   p.Set("pid", (int)GetCurrentProcessId());
-  p.Set("clientVersion", "1.0.2");
+  p.Set("clientVersion", TW_VERSION);
   Send(IpcMake("hello", p));
 }
 

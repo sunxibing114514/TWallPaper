@@ -304,7 +304,7 @@ bool WallMounter::MountClassic(D3dDevice& d3d, const std::vector<MonitorInfo>& m
   TopologyProbe p = ProbeTopology();
 
   std::vector<HWND> candidates;
-  if (p.wallpaperWorker) candidates.push_back(p.wallpaperWorker);
+  if (p.wallpaperWorker && IsWindow(p.wallpaperWorker)) candidates.push_back(p.wallpaperWorker);
   HWND workerChild = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
   while (workerChild && !IsExplorerWindow(workerChild))
     workerChild = FindWindowExW(progman, workerChild, L"WorkerW", nullptr);
@@ -312,6 +312,8 @@ bool WallMounter::MountClassic(D3dDevice& d3d, const std::vector<MonitorInfo>& m
   // Reparenting into Progman while SHELLDLL_DefView lives there covers the icons with our surface
   // (a black desktop that looks like a broken machine). Only use it when there is no DefView at all,
   // i.e. a shell we do not recognise; otherwise it is better to fall through to the static fallback.
+  // The same rule applies to the Raised desktop: there the DefView sits under a Progman WorkerW, so
+  // reparenting into Progman puts our surface in front of the icons rather than behind them.
   if (!p.defView || !p.defUnderProgman) candidates.push_back(progman);
 
   for (HWND cand : candidates) {
@@ -347,6 +349,7 @@ void WallMounter::Unmount() {
     // the renderer may still be presenting into them.
     for (auto& w : windows_)
       if (w && w->hwnd()) ShowWindow(w->hwnd(), SW_HIDE);
+    RestoreDesktopLocked();
     level_ = MountLevel::None;  // stop rendering into them; the handles go away with the process
     parent_ = nullptr;
     LOGW("unmount skipped: the renderer is wedged inside Present");
@@ -354,8 +357,47 @@ void WallMounter::Unmount() {
   }
   std::lock_guard<std::mutex> lk(mu_);
   windows_.clear();
+  RestoreDesktopLocked();
   level_ = MountLevel::None;
   parent_ = nullptr;
+}
+
+// Give the desktop back. Destroying our child windows removes them from WorkerW/Progman, but the shell
+// is left however NudgeProgman arranged it, and anything we raised out of the way stays raised: the
+// user's icons can end up behind the wallpaper layer, or the wallpaper layer in front of the icons,
+// until Explorer happens to re-lay them out. Put the layer we mounted into back at the bottom and make
+// sure the icon view is visible again. Runs on the UI thread, so every call here has to be bounded —
+// a hung shell must not turn "关闭壁纸" into a frozen app.
+void WallMounter::RestoreDesktopLocked() {
+  HWND worker = probe_.wallpaperWorker;
+  if (!worker || !IsWindow(worker)) worker = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr);
+  if (worker && IsExplorerWindow(worker)) {
+    // No SWP_SHOWWINDOW: a hidden WorkerW is how Windows shows a plain background, and forcing it
+    // visible would draw a second wallpaper layer over the DefView.
+    SetWindowPos(worker, HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+  }
+  HWND progman = probe_.progman;
+  if (!progman || !IsWindow(progman)) progman = FindWindowW(L"Progman", nullptr);
+  if (!progman) return;
+  HWND defView = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+  if (!defView) {
+    // Raised desktops keep the icon view under one of Progman's WorkerW children.
+    HWND w = FindWindowExW(progman, nullptr, L"WorkerW", nullptr);
+    int guard = 0;
+    while (w && !defView && ++guard < 16) {
+      defView = FindWindowExW(w, nullptr, L"SHELLDLL_DefView", nullptr);
+      w = FindWindowExW(progman, w, L"WorkerW", nullptr);
+    }
+  }
+  if (!defView || !IsWindow(defView)) return;
+  if (!IsWindowVisible(defView)) {
+    ShowWindowAsync(defView, SW_SHOW);
+    LOGW("desktop icon view was hidden; asked the shell to show it again");
+  }
+  // Keep the icons above the wallpaper layer if the shell put them the other way round.
+  SetWindowPos(defView, HWND_TOP, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
 }
 
 bool WallMounter::ParentAlive() const {

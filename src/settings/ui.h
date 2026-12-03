@@ -39,6 +39,9 @@ class Ui {
   void begin(ID2D1HwndRenderTarget* rt, const Palette& pal, Input in, float dt, float scale);
   // Releases the cached IDWriteTextFormats (they bake the DPI scale at creation time).
   void resetFormatCache();
+  // Call right after the render target is thrown away, so the next begin() rebuilds its brush even if
+  // the new target lands on the same address as the freed one.
+  void onTargetLost() { ++targetGen_; }
   void end();
 
   void pushClip(Rect r);
@@ -100,6 +103,11 @@ class Ui {
   ID2D1Factory* d2d_ = nullptr;
   IDWriteFactory* dw_ = nullptr;
   IDWriteTextFormat* baseFmt_ = nullptr;
+  // Bumped by App whenever it throws the render target away (device loss, resize failure, DPI move).
+  // A fresh target is often allocated at the same address as the freed one, so the pointer itself
+  // cannot tell a new device from the old one.
+  unsigned targetGen_ = 0;
+  unsigned boundGen_ = 0;
   ComPtr<ID2D1SolidColorBrush> brush_;  // reused for every fill/stroke/text draw
   Palette pal_{};
   Input in_{};

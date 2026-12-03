@@ -51,6 +51,14 @@ bool FolderWatcher::Start(std::string folderId, std::wstring path, int debounceM
   }
   ioEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!ioEvent_ || !stopEvent_) {
+    // WaitForMultipleObjects on a NULL handle returns WAIT_FAILED, which matches none of the branches
+    // in Run(): the loop then falls through to the timeout path on every iteration and spins at 100%
+    // CPU for the life of the process.
+    LOGE("watcher event creation failed %lu", GetLastError());
+    Stop();
+    return false;
+  }
   running_ = true;
   thread_ = CreateThread(nullptr, 256 * 1024, &FolderWatcher::Thunk, this, 0, nullptr);
   if (!thread_) {
@@ -151,6 +159,12 @@ void FolderWatcher::Run() {
     HANDLE waits[2] = {stopEvent_, ioEvent_};
     DWORD w = WaitForMultipleObjects(2, waits, FALSE, waitMs);
 
+    if (w == WAIT_FAILED) {
+      // A handle went bad under us; retrying would spin. Leave and let the caller restart the watch.
+      LOGW("watch wait failed %lu on %s", GetLastError(), Narrow(path_).c_str());
+      emit(true);
+      break;
+    }
     if (w == WAIT_OBJECT_0) break;  // stop
     if (w == WAIT_OBJECT_0 + 1) {
       DWORD bytes = 0;
@@ -163,6 +177,14 @@ void FolderWatcher::Run() {
         break;
       }
       ioPending = false;
+      // A zero-byte completion means the kernel dropped the records (buffer overflow,
+      // ERROR_NOTIFY_ENUM_DIR). CollectNames would add nothing, so the change would be lost until a
+      // manual rescan; report the folder as needing a full rescan instead.
+      if (bytes == 0) {
+        LOGW("watch buffer overflow on %s; asking for a rescan", Narrow(path_).c_str());
+        emit(true);
+        continue;
+      }
       CollectNames(buf.data(), bytes, pending);
       due = GetTickCount64() + debounceMs_;
       continue;

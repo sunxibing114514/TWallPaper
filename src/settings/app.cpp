@@ -564,14 +564,23 @@ void App::OnEvent(const Json& msg) {
       EmptyClipboard();
       size_t bytes = (text.size() + 1) * sizeof(wchar_t);
       HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-      if (mem) {
-        void* dst = GlobalLock(mem);
+      // GlobalLock returning null was ignored and memcpy'd into, and a failed SetClipboardData leaked
+      // the block. Both are only reachable when the machine is already out of memory, which is exactly
+      // when crashing the settings window is least welcome.
+      void* dst = mem ? GlobalLock(mem) : nullptr;
+      if (dst && bytes) {
         memcpy(dst, text.c_str(), bytes);
         GlobalUnlock(mem);
-        SetClipboardData(CF_UNICODETEXT, mem);
+        if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+          GlobalFree(mem);
+        } else {
+          Toast(L"配置已复制到剪贴板");
+        }
+      } else {
+        if (mem) GlobalFree(mem);
+        Toast(L"内存不足，未能复制配置");
       }
       CloseClipboard();
-      Toast(L"配置已复制到剪贴板");
     }
   } else if (kind == "thumb") {
     // The Host generated cached thumbnails. Only the "this file has none" markers whose file has
@@ -657,7 +666,13 @@ void App::Paint() {
     // Still consume the one-shot input flags, otherwise a click queued while the target was gone
     // is replayed into the first frame that does paint.
     ConsumeInput();
+    // Arm the slow retry. The EndDraw path below does this for the device-loss case, but this early
+    // return is the one taken when the rebuild itself keeps failing — and once the 700 ms animation
+    // timer stops (there is no animation because nothing paints) nothing would ever paint again: the
+    // window stayed blank until the user moved the mouse over it.
+    if (!recreateTimer_) recreateTimer_ = SetTimer(hwnd_, kRecreateTimer, 2000, nullptr);
     EndPaint(hwnd_, &ps);
+    DrainDeferred();
     return;
   }
   static ULONGLONG last = GetTickCount64();
@@ -727,6 +742,7 @@ void App::Paint() {
     // the new one on the next paint.
     ReleaseThumbs();
     rt_.reset();
+    ui_.onTargetLost();
     // 重建后重画一次；连续失败先停手（不烧 CPU），再退到 2 秒重试一次——
     // 设备一直丢（驱动更新、远程桌面切换）时窗口会永久空白，那看起来就是“卡死”。
     if (++targetRetries_ <= 5) {
@@ -1079,9 +1095,11 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case kMsgPickFiles: {
       // Same reason as kMsgPickFolder: the modal dialog must not open inside the paint pass. The
-      // folder id comes in LPARAM and points at a std::string owned by the page's folder vector,
-      // which is stable because no snapshot can be applied while this message is being handled.
-      const std::string folderId = lp ? *(const std::string*)lp : std::string();
+      // folder id arrives as a heap string the page allocated (see LibraryPage): passing a pointer
+      // into state_.cfg.folders was wrong because a snapshot queued behind this message rebuilds that
+      // vector before the message is dispatched, so the string would already be freed.
+      std::unique_ptr<std::string> fid(reinterpret_cast<std::string*>(lp));
+      const std::string folderId = fid ? *fid : std::string();
       if (folderId.empty()) return 0;
       auto files = PickFiles();
       if (!files.empty()) {
@@ -1099,7 +1117,8 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case kMsgRelocateFolder: {
-      const std::string folderId = lp ? *(const std::string*)lp : std::string();
+      std::unique_ptr<std::string> fid(reinterpret_cast<std::string*>(lp));
+      const std::string folderId = fid ? *fid : std::string();
       if (folderId.empty()) return 0;
       std::wstring dir = PickFolder();
       if (!dir.empty()) {
@@ -1123,7 +1142,14 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       // Keep the frameless window from looking "inactive" (DefWindowProc would draw a grey frame).
       return TRUE;
     case WM_SIZE: {
-      if (rt_ && FAILED(rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp))))) rt_.reset();
+      if (rt_ && FAILED(rt_->Resize(D2D1::SizeU(LOWORD(lp), HIWORD(lp))))) {
+        // The bitmaps belong to the target being thrown away. Releasing only the target left the
+        // thumbnails tied to a dead device, so every later DrawBitmap returned
+        // D2DERR_WRONG_RESOURCE_DOMAIN and the grid stayed blank instead of re-decoding.
+        ReleaseThumbs();
+        rt_.reset();
+        ui_.onTargetLost();
+      }
       KickAnimation();
       return 0;
     }
@@ -1146,6 +1172,7 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       // 只丢渲染目标（尺寸/DPI 都变了），工厂与文字格式按需重建，避免整条
       // D2D/DWrite 栈重建时旧的设备相关资源还挂在老目标上。
       rt_.reset();
+      ui_.onTargetLost();
       targetRetries_ = 0;
       InvalidateRect(h, nullptr, FALSE);
       return 0;
