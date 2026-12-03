@@ -512,7 +512,9 @@ void App::OnSnapshot(Json& msg) {
   // visibly does something instead of dropping the user back on the library list.
   if (!pendingFolderPath_.empty()) {
     for (const auto& f : state_.cfg.folders) {
-      if (f.path == pendingFolderPath_) {
+      // Case-insensitive: the Host stores the string it was given, and Windows paths are not
+      // case-sensitive, so "C:\Video" and "c:\video" are the same folder.
+      if (_stricmp(f.path.c_str(), pendingFolderPath_.c_str()) == 0) {
         state_.selectedFolder = f.id;
         page_ = kPageFolder;
         scroll_ = 0;
@@ -520,7 +522,17 @@ void App::OnSnapshot(Json& msg) {
         break;
       }
     }
+    // Give up after a while: if the Host rejected the path (missing folder, or already in the
+    // library) there is no id to wait for, and the flag must not hijack a later unrelated snapshot.
+    const ULONGLONG now = GetTickCount64();
+    if (pendingFolderAt_ == 0) pendingFolderAt_ = now;
+    if (!pendingFolderPath_.empty() && now - pendingFolderAt_ > 8000) {
+      LOGW("folder %s never appeared in the library", pendingFolderPath_.c_str());
+      pendingFolderPath_.clear();
+      pendingFolderAt_ = 0;
+    }
   }
+  if (pendingFolderPath_.empty()) pendingFolderAt_ = 0;
 }
 
 void App::OnConfigOnly(const Json& cfgJson) {
@@ -1049,6 +1061,7 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // config that contains it arrives. Without this the user picked a folder and stayed on the
         // library list, which looked like the picker had done nothing at all.
         pendingFolderPath_ = path;
+        pendingFolderAt_ = GetTickCount64();
         Toast(L"已添加文件夹，正在读取…");
       }
       RequestRepaint();
