@@ -196,11 +196,15 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
     if (ui.button(p.id(), btn2, L"导入媒体", BtnStyle::Text)) {
       st.selectedFolder = f.id;
       // Posted, not called: a file dialog is modal and runs a nested message loop. Opening it here
-      // would put that loop inside the paint pass (see kMsgPickFolder).
-      PostMessage(act.hwnd, tw::kMsgPickFiles, 0, (LPARAM)new std::string(f.id));
+      // would put that loop inside the paint pass (see kMsgPickFolder). The id travels as an owned
+      // heap string — a pointer into cfg.folders would dangle by the time the message is dispatched —
+      // and is freed here if the post fails (window closing), since nothing will ever receive it.
+      auto* id = new std::string(f.id);
+      if (!PostMessage(act.hwnd, tw::kMsgPickFiles, 0, (LPARAM)id)) delete id;
     }
     if (ui.button(p.id(), btn3, L"重新定位", BtnStyle::Text)) {
-      PostMessage(act.hwnd, tw::kMsgRelocateFolder, 0, (LPARAM)new std::string(f.id));
+      auto* id = new std::string(f.id);
+      if (!PostMessage(act.hwnd, tw::kMsgRelocateFolder, 0, (LPARAM)id)) delete id;
     }
     if (ui.button(p.id(), btn4, armed ? L"确认移除" : L"移除", BtnStyle::Text)) {
       if (armed) {
