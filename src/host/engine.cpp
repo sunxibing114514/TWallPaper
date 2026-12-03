@@ -148,8 +148,20 @@ void Engine::ShowItem(const MediaItem& item, bool fade) {
 }
 
 void Engine::OnConfigChanged() {
-  dirty_ = true;
   cfgDirty_ = true;
+  if (wake_) SetEvent(wake_);
+}
+
+void Engine::CloseMedia() {
+  // The wallpaper was switched off. The Host already unmounted the windows, so nothing is on screen;
+  // the render thread must nevertheless stop decoding, otherwise a video keeps running invisible and
+  // keeps a core busy after "关闭壁纸". Only a request is posted here — taking stateMu_ and releasing
+  // the player on the UI thread would race the render thread inside Present().
+  {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    pendingItem_.reset();
+    closeRequested_ = true;
+  }
   if (wake_) SetEvent(wake_);
 }
 
@@ -412,6 +424,7 @@ void Engine::ThreadMain() {
     // the settings snapshot) waits on a decoder probe.
     std::optional<MediaItem> pending;
     bool pendingFade = true;
+    bool closeRequested = false;
     {
       std::lock_guard<std::mutex> lk(stateMu_);
       if (pendingItem_) {
@@ -419,6 +432,24 @@ void Engine::ThreadMain() {
         pendingFade = pendingFade_;
         pendingItem_.reset();
       }
+      closeRequested = closeRequested_;
+      closeRequested_ = false;
+    }
+    if (closeRequested) {
+      // Requested by CloseMedia() while the wallpaper is off. Closing the player joins the audio
+      // feeder, so this must stay on the render thread and out of the UI thread's way.
+      std::lock_guard<std::mutex> lk(stateMu_);
+      CloseMediaLocked();
+      ReleasePrevLocked();
+      hasItem_ = false;
+      item_ = MediaItem{};
+      isVideo_ = false;
+      // A close is not a failure: forget the streak and any queued "next" so switching the wallpaper
+      // back on starts from a clean pick instead of racing the fail path.
+      failStreak_ = 0;
+      needsNext_ = false;
+      PublishStatusLocked();
+      continue;
     }
     if (pending) {
       const bool ok = LoadItem(*pending, pendingFade);

@@ -66,6 +66,10 @@ class Engine {
   void SetLowPower(bool on);
 
   void ShowItem(const MediaItem& item, bool fade);
+  // Drops the decoder, the last frame and the current item name without waiting for the render
+  // thread: the wallpaper was switched off and nothing is on screen any more, so the decode work has
+  // to stop too (it used to keep running, invisible, and kept a core busy).
+  void CloseMedia();
   void RequestRedraw();
   void OnConfigChanged();
   void OnMonitorsChanged();
@@ -116,6 +120,9 @@ class Engine {
   mutable std::mutex stateMu_;       // guards the few fields other threads may still read
   mutable std::mutex statusMu_;      // guards cached_, lastError_, pauseReason_
   std::optional<MediaItem> pendingItem_;
+  // Set by CloseMedia() (UI thread) and consumed by the render thread, which is the only one allowed
+  // to release the player and its audio feeder.
+  bool closeRequested_ = false;
   std::atomic<bool> pendingFade_{true};
   MediaItem item_;
   bool hasItem_ = false;

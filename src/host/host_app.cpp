@@ -601,6 +601,11 @@ void HostApp::ApplyEnabled(bool on) {
     const bool wasStatic = mounter_.level() == MountLevel::Static;
     if (mounter_.mounted() || wasStatic) mounter_.Unmount();
     if (wasStatic) RestoreUserWallpaper();
+    // Drop the decoder and the last frame as well. Mounting only decides where we draw: with the
+    // engine still holding a player, the render thread kept decoding and presenting a video nobody
+    // could see, so "关闭壁纸" left the process burning CPU with no visible effect.
+    if (engine_) engine_->CloseMedia();
+    currentId_.clear();  // the desktop is the user's again; the next enable picks a fresh item
   }
   BroadcastEvent("wallpaper_state", Json(on));
   BroadcastSnapshot();
