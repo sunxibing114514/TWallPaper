@@ -370,7 +370,11 @@ void Engine::TickVideoLocked() {
   // The reader can hand back the same sample twice (stream tick, or a decoder that is behind the
   // clock). Drawing it again costs a full-window blend plus a vblank wait for a picture that is
   // already on screen, which is what makes a video wallpaper eat a core while looking stuck.
-  if (ts == lastPresentHns_ && fadeMs_ == 0 && !havePrev_) {
+  // lastPresentHns_ == 0 means nothing has been presented since the item was opened (the field is
+  // cleared by CloseMediaLocked, and a stream may well start at timestamp 0), so the skip must not
+  // fire then: otherwise the first frame after every open is thrown away, and a file whose samples
+  // all carry timestamp 0 is never drawn at all while the thread spins on 4 ms waits.
+  if (lastPresentHns_ > 0 && ts == lastPresentHns_ && fadeMs_ == 0 && !havePrev_) {
     WaitForSingleObject(wake_, 4);
     return;
   }
@@ -433,13 +437,20 @@ void Engine::ThreadMain() {
     bool closeRequested = false;
     {
       std::lock_guard<std::mutex> lk(stateMu_);
-      if (pendingItem_) {
+      // Read-and-clear in one lock scope, and only *either* the close or the queued item is taken
+      // per pass. Taking both dropped the item whenever "关闭壁纸" and "开启壁纸" were both clicked
+      // while this thread was still inside a slow Open(): the close branch `continue`s, so the copy
+      // of the item already taken above went out of scope, and the engine was left with no item
+      // after the user had switched the wallpaper back on. CloseMedia() resets pendingItem_, so a
+      // queued item can only be newer than the close request and must not be discarded.
+      closeRequested = closeRequested_;
+      if (closeRequested) {
+        closeRequested_ = false;
+      } else if (pendingItem_) {
         pending = *pendingItem_;
         pendingFade = pendingFade_;
         pendingItem_.reset();
       }
-      closeRequested = closeRequested_;
-      closeRequested_ = false;
     }
     if (closeRequested) {
       // Requested by CloseMedia() while the wallpaper is off. Closing the player joins the audio

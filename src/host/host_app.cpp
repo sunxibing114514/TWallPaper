@@ -641,6 +641,10 @@ void HostApp::UpdatePowerState() {
 }
 
 void HostApp::EnsureTrayIcon(HWND owner) {
+  // A WM_TIMER can still be dispatched after WM_ENDSESSION has run Shutdown() (the loop keeps
+  // running until WM_QUIT). Re-adding the icon then puts one into a shell that is going away and
+  // re-arms the timer after teardown already killed it.
+  if (shuttingDown_) return;
   if (tray_.Add(owner, nullptr, L"TWallPaper")) {
     trayRetries_ = 0;
     if (trayRetryTimer_) {
@@ -651,7 +655,13 @@ void HostApp::EnsureTrayIcon(HWND owner) {
     return;
   }
   LOGE("tray icon could not be added (shell not ready?)");
-  if (!trayRetryTimer_) trayRetryTimer_ = SetTimer(owner, kTrayRetryTimerId, 2000, nullptr);
+  if (!trayRetryTimer_) {
+    // A fresh sequence starts from zero. The count left over from an earlier shell that never
+    // answered otherwise makes the first tick give up on the spot (RetryTrayIcon compares it with
+    // kTrayRetryMax), so the retry after an explorer restart could never run even once.
+    trayRetries_ = 0;
+    trayRetryTimer_ = SetTimer(owner, kTrayRetryTimerId, 2000, nullptr);
+  }
 }
 
 void HostApp::RetryTrayIcon() {
