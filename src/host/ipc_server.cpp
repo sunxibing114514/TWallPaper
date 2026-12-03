@@ -51,6 +51,22 @@ void JoinOrDetach(std::thread& t, const char* what) {
   t.detach();
 }
 
+// A named-pipe instance in flight: the accept thread blocks in ConnectNamedPipe on it, and Stop()
+// has to be able to abort that from the outside. Closing the handle is what aborts it, so ownership
+// has to be explicit — both sides closing it would be a double close, and neither closing it leaves
+// Stop() blocked forever.
+struct Instance {
+  HANDLE pipe = nullptr;
+  std::atomic<bool> owner{true};  // true while the accept thread is still responsible for the handle
+};
+
+// Claim responsibility for closing the instance handle. Returns true when the caller is now the owner
+// and must CloseHandle(inst->pipe). Only one side can win the exchange, which is what keeps a
+// listen instance from being closed twice — or not at all — when Stop() races a connect.
+bool ClaimInstance(std::shared_ptr<Instance>& inst) {
+  return inst && inst->owner.exchange(false);
+}
+
 }  // namespace
 
 bool IpcServer::Start(MessageHandler onMessage, ConnectHandler onConnect) {
@@ -70,16 +86,31 @@ void IpcServer::Stop() {
   // reach its own "running_ is false" check. That is the whole reason 退出 hung: the shutdown trace
   // (host_app.cpp Shutdown) stops at "shutdown 5: power monitor stopped" on every run, i.e. inside
   // this function, and it reproduced on v1.0.4 too, so the flaw predates the 1.0.5 work.
-  // The accept thread owns the handle: it wakes on the cancel below, sees running_ == false, closes the
-  // pipe itself (closing it also aborts the pending connect) and leaves.
+  // Instead of cancelling: take the parked instance and close it. Closing a pipe aborts its pending
+  // ConnectNamedPipe deterministically, which the CancelSynchronousIo loop below does not reliably do,
+  // so the accept thread wakes, sees running_ == false and returns. No thread is ever detached and
+  // nothing is closed twice: Instance::owner is the single arbiter of who closes the handle.
+  {
+    std::shared_ptr<Instance> inst;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      inst = listening_;
+      listening_.reset();
+    }
+    if (inst) {
+      if (ClaimInstance(inst)) {
+        CloseHandle(inst->pipe);   // Stop() took it: the pending connect is aborted, nothing to accept
+        inst->pipe = nullptr;
+      }
+    }
+  }
   if (accept_.joinable()) {
     for (int i = 0; i < 100; ++i) {
       CancelSynchronousIo(accept_.native_handle());
       if (WaitForSingleObject(accept_.native_handle(), 20) == WAIT_OBJECT_0) break;
     }
-    // Bounded, because CancelSynchronousIo does not always abort a blocking ConnectNamedPipe. The
-    // process is on its way out, so a thread that will not come back is detached instead of blocking
-    // the UI thread — the same rule the importer and the render thread follow.
+    // Bounded as the last resort: even so, the UI thread must never be blocked here on the way out,
+    // which is the same rule the importer and the render thread already follow.
     JoinOrDetach(accept_, "ipc accept");
   }
 
@@ -146,26 +177,36 @@ void IpcServer::AcceptLoop() {
       Sleep(500);  // only on hard failure; not a polling loop for state
       continue;
     }
+    auto inst = std::make_shared<Instance>();
+    inst->pipe = pipe;
+    // Publish the instance so Stop() can abort this pending connect by claiming the handle. The
+    // instance is published with owner=true, i.e. "the accept thread will close it"; whoever flips
+    // that flag first closes it, so exactly one CloseHandle happens per instance.
     {
-      // Drop the instance instead of entering a ConnectNamedPipe nobody will cancel if Stop() has
-      // already run. The handle is never published anywhere else: this thread is its only owner, which
-      // is why Stop() can cancel and join it safely.
       std::lock_guard<std::mutex> lk(mu_);
       if (!running_) {
+        inst->owner = false;
         CloseHandle(pipe);
         break;
       }
+      listening_ = inst;
     }
     BOOL ok = ConnectNamedPipe(pipe, nullptr);
     DWORD err = ok ? 0 : GetLastError();
+    // Losing the claim means Stop() closed the handle while we were parked in ConnectNamedPipe: the
+    // wait was aborted, so there is nothing to accept.
+    if (!ClaimInstance(inst)) break;
     if (!running_) {
-      CloseHandle(pipe);  // the only close on this handle: see Stop()
+      CloseHandle(pipe);
       break;
     }
     if (!ok && err != ERROR_PIPE_CONNECTED) {
       CloseHandle(pipe);
       continue;
     }
+    // A client is attached. Hand the instance over to the session — DropSession closes it — and clear
+    // the published slot in the same critical section, so Stop() can never see an instance that now
+    // belongs to a live session and close it out from under the reader/writer threads.
     auto session = std::make_shared<Session>();
     session->pipe = pipe;
     session->writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -174,6 +215,7 @@ void IpcServer::AcceptLoop() {
     int id = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
+      if (listening_ == inst) listening_.reset();
       id = nextId_++;
       sessions_[id] = session;
     }

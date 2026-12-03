@@ -57,10 +57,10 @@ class IpcServer {
   mutable std::mutex mu_;
   std::map<int, std::shared_ptr<Session>> sessions_;
   int nextId_ = 1;
-  // No listening-pipe handle is stored here on purpose: the accept thread creates, blocks in and closes
-  // each instance itself. Publishing it let Stop() close/disconnect it concurrently, and a
-  // DisconnectNamedPipe against the accept thread's pending ConnectNamedPipe blocked forever (that was
-  // the 退出 hang).
+  // The listen instance currently parked in ConnectNamedPipe, so that Stop() can abort it by closing
+  // the handle. No longer a plain HANDLE: it existed only so Stop() could reach the handle, and that
+  // is what made the hang possible.
+  std::shared_ptr<Instance> listening_;
   std::thread accept_;
   MessageHandler onMessage_;
   ConnectHandler onConnect_;
