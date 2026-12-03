@@ -16,6 +16,13 @@ constexpr UINT kMsgShowSettings = WM_APP + 91;
 // the modal outside the pass, so the result is handled against a finished frame.
 constexpr UINT kMsgPickFolder = WM_APP + 92;
 
+// Same trick for the two other pickers on the library page. "导入媒体" opens a multi-file dialog and
+// "重新定位" opens a folder dialog; both ran inside the paint pass, which is the bug that made the
+// add-folder button look dead. The button click is inside a row that belongs to one folder card, so
+// the folder id travels in LPARAM: the handler reads it after the dialog returns.
+constexpr UINT kMsgPickFiles = WM_APP + 93;     // LPARAM = const std::string* of the folder id
+constexpr UINT kMsgRelocateFolder = WM_APP + 94;  // LPARAM = const std::string* of the folder id
+
 // Settings window class name; also the handle lookup key for the message above.
 constexpr wchar_t kSettingsClass[] = L"TWallPaperSettings";
 

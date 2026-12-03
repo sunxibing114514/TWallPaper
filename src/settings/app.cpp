@@ -1077,6 +1077,40 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       RequestRepaint();
       return 0;
     }
+    case kMsgPickFiles: {
+      // Same reason as kMsgPickFolder: the modal dialog must not open inside the paint pass. The
+      // folder id comes in LPARAM and points at a std::string owned by the page's folder vector,
+      // which is stable because no snapshot can be applied while this message is being handled.
+      const std::string folderId = lp ? *(const std::string*)lp : std::string();
+      if (folderId.empty()) return 0;
+      auto files = PickFiles();
+      if (!files.empty()) {
+        Json a = Json::MakeObject();
+        a.Set("folderId", folderId);
+        a.Set("mode", state_.cfg.importDefaultMode);
+        a.Set("conflict", state_.cfg.importConflictPolicy);
+        Json arr = Json::MakeArray();
+        for (auto& file : files) arr.Push(Json(Narrow(file)));
+        a.Set("files", arr);
+        Command("import", std::move(a));
+        Toast(FormatW(L"开始导入 %zu 个文件", files.size()));
+      }
+      RequestRepaint();
+      return 0;
+    }
+    case kMsgRelocateFolder: {
+      const std::string folderId = lp ? *(const std::string*)lp : std::string();
+      if (folderId.empty()) return 0;
+      std::wstring dir = PickFolder();
+      if (!dir.empty()) {
+        Json a = Json::MakeObject();
+        a.Set("folderId", folderId);
+        a.Set("path", Narrow(dir));
+        Command("relocate_folder", std::move(a));
+      }
+      RequestRepaint();
+      return 0;
+    }
     case kMsgShowSettings:
       BringToFront();
       return 0;

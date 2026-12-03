@@ -188,26 +188,12 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
     }
     if (ui.button(p.id(), btn2, L"导入媒体", BtnStyle::Text)) {
       st.selectedFolder = f.id;
-      auto files = st.pickFiles ? st.pickFiles() : std::vector<std::wstring>();
-      if (!files.empty()) {
-        Json a = Json::MakeObject();
-        a.Set("folderId", f.id);
-        a.Set("mode", st.cfg.importDefaultMode);
-        a.Set("conflict", st.cfg.importConflictPolicy);
-        Json arr = Json::MakeArray();
-        for (auto& file : files) arr.Push(Json(Narrow(file)));
-        a.Set("files", arr);
-        act.command("import", a);
-      }
+      // Posted, not called: a file dialog is modal and runs a nested message loop. Opening it here
+      // would put that loop inside the paint pass (see kMsgPickFolder).
+      PostMessage(act.hwnd, tw::kMsgPickFiles, 0, (LPARAM)&f.id);
     }
     if (ui.button(p.id(), btn3, L"重新定位", BtnStyle::Text)) {
-      std::wstring dir = st.pickFolder ? st.pickFolder() : L"";
-      if (!dir.empty()) {
-        Json a = Json::MakeObject();
-        a.Set("folderId", f.id);
-        a.Set("path", Narrow(dir));
-        act.command("relocate_folder", a);
-      }
+      PostMessage(act.hwnd, tw::kMsgRelocateFolder, 0, (LPARAM)&f.id);
     }
     if (ui.button(p.id(), btn4, armed ? L"确认移除" : L"移除", BtnStyle::Text)) {
       if (armed) {
