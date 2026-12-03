@@ -212,7 +212,6 @@ bool Library::Stop() {
     if (stop_) SetEvent(stop_);
     if (wake_) SetEvent(wake_);
   }
-  bool exited = true;
   if (worker_.joinable()) {
     // Bounded: a thumbnail/video-probe job can sit in a codec for a while, and "exit" must not wait
     // for it. On timeout the worker (and this object) is leaked by the caller.

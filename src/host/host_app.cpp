@@ -1189,12 +1189,13 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == kHealthTimerId) {
         // 渲染设备丢失（TDR、驱动更新、显示模式切换）时 Present 会一直失败：画面停在最后一帧，
         // 渲染线程却还在按视频帧率空转。渲染线程只置标志，由这里在 UI 线程上卸载并降级。
-        if (engine_.TakeDeviceLost()) {
-          // Consume the flag even when nothing is mounted, so a dead device does not rewrite the log
-          // every three seconds while the retry ladder is backing off.
-          if (mounter_.level() != MountLevel::None) {
-            LOGW("render device lost; unmounting and escalating the mount level");
-            Unmount();
+        if (engine_ && engine_->TakeDeviceLost()) {
+          // Consume the flag even when nothing was mounted, so a dead device does not rewrite the log
+          // every three seconds while the retry ladder is backing off. Only a dynamic mount needs the
+          // escalation: once the mounter is on the static level nothing is being presented any more.
+          if (IsDynamicLevel(mounter_.level())) {
+            LOGW("render device lost; remounting (this escalates to the static level if it fails)");
+            RemountDesktop();
           }
         }
         // Explorer 重启、父窗口被销毁、窗口被别的程序 reparent 时 TaskbarCreated 不一定送达，

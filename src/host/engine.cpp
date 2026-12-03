@@ -86,13 +86,15 @@ void Engine::RequestNextLocked(const char* why) {
     if (deps_.onNeedsNext) deps_.onNeedsNext();
   } else if (failStreak_ == 8) {
     SetError("没有可播放的媒体（已连续失败 8 次，轮播暂停）");
-    std::string why;
+    // Shadowing the parameter on purpose is what C4457 warns about, and the shadow made the log line
+    // read as if it printed the failure reason. Name it for what it is: the published status error.
+    std::string statusError;
     {
       std::lock_guard<std::mutex> lk(statusMu_);
-      why = lastError_;
+      statusError = lastError_;
     }
-    LOGW("%s", why.c_str());
-    if (deps_.onFatal) deps_.onFatal(why);
+    LOGW("%s", statusError.c_str());
+    if (deps_.onFatal) deps_.onFatal(statusError);
   }
 }
 
