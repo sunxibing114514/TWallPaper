@@ -38,6 +38,19 @@ constexpr size_t kMaxQueuedFrames = 512;
 // Host's handles and threads. The settings process uses exactly one, plus one while reconnecting.
 constexpr int kMaxSessions = 8;
 
+// Join a worker for a bounded time, then detach it. Used only on the shutdown path, where blocking the
+// UI thread indefinitely is worse than letting the OS reclaim a thread that is stuck inside a blocking
+// pipe call: this is what kept "退出" from ever finishing.
+void JoinOrDetach(std::thread& t, const char* what) {
+  if (!t.joinable()) return;
+  if (WaitForSingleObject(t.native_handle(), 1500) == WAIT_OBJECT_0) {
+    t.join();
+    return;
+  }
+  LOGW("%s thread still running after 1.5 s; detaching it for process exit", what);
+  t.detach();
+}
+
 }  // namespace
 
 bool IpcServer::Start(MessageHandler onMessage, ConnectHandler onConnect) {
@@ -61,16 +74,17 @@ void IpcServer::Stop() {
     if (listening_) DisconnectNamedPipe(listening_);
   }
   if (accept_.joinable()) {
-    // DisconnectNamedPipe alone does not always complete a ConnectNamedPipe that has no client yet;
-    // without CancelSynchronousIo the join below hangs at exit and the Host never quits. Cancelling
-    // once is not enough either: the accept thread can enter ConnectNamedPipe just after the cancel,
-    // so keep interrupting until it is actually out (it exits on the first pass where running_ is
-    // false, so this is a couple of iterations, bounded at ~2 s).
+    // DisconnectNamedPipe alone does not always complete a ConnectNamedPipe that has no client yet, so
+    // the pending call is interrupted with CancelSynchronousIo. Even that can fail (seen on this
+    // machine: in a session with no Explorer the accept thread stays inside ConnectNamedPipe), and
+    // the join that used to follow was unbounded — the UI thread blocked there forever, which is the
+    // "退出点了没反应、进程不结束" symptom. Every join here is therefore bounded: the process is on its
+    // way out, so a thread that will not come back is detached and left to the OS.
     for (int i = 0; i < 100; ++i) {
       CancelSynchronousIo(accept_.native_handle());
       if (WaitForSingleObject(accept_.native_handle(), 20) == WAIT_OBJECT_0) break;
     }
-    accept_.join();
+    JoinOrDetach(accept_, "ipc accept");
   }
 
   std::map<int, std::shared_ptr<Session>> copy;
@@ -83,8 +97,8 @@ void IpcServer::Stop() {
     s.dead = true;
     if (s.stopEvent) SetEvent(s.stopEvent);
     if (s.pipe) CancelIoEx(s.pipe, nullptr);
-    if (s.reader.joinable()) s.reader.join();
-    if (s.writer.joinable()) s.writer.join();
+    JoinOrDetach(s.reader, "ipc reader");
+    JoinOrDetach(s.writer, "ipc writer");
     if (s.pipe) {
       CloseHandle(s.pipe);
       s.pipe = nullptr;

@@ -226,12 +226,18 @@ bool App::EnsureTarget(const RECT& rc) {
   // monitor DPI, DrawText would convert those fonts again (DPI/96) on top of the scale_ already
   // applied, so every glyph rendered ~scale_ too large for its box — text overflowed/crammed and
   // hit-testing no longer matched what the user saw. At 96 DPI the DIP and pixel spaces coincide.
-  if (FAILED(d2d_->CreateHwndRenderTarget(
-          D2D1::RenderTargetProperties(
-              D2D1_RENDER_TARGET_TYPE_DEFAULT,
-              D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
-          D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(w, h)), rt_.put())))
+  const HRESULT hr = d2d_->CreateHwndRenderTarget(
+      D2D1::RenderTargetProperties(
+          D2D1_RENDER_TARGET_TYPE_DEFAULT,
+          D2D1::PixelFormat(DXGI_FORMAT_UNKNOWN, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
+      D2D1::HwndRenderTargetProperties(hwnd_, D2D1::SizeU(w, h)), rt_.put());
+  if (FAILED(hr)) {
+    // The HRESULT is what identifies this: e.g. a window whose desktop never gets composited (a service
+    // session, a disconnected RDP session) fails here, and the caller used to drop through to a bare
+    // exit code 3 with nothing in the log.
+    LOGW("CreateHwndRenderTarget failed (hr=0x%08lx, %ux%u)", (unsigned long)hr, w, h);
     return false;
+  }
   rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
   rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
   return true;
@@ -269,10 +275,8 @@ bool App::InitGraphics() {
   RECT rc{};
   GetClientRect(hwnd_, &rc);
   if (!EnsureTarget(rc)) {
-    // Everything above this line succeeded, so this is a presentation problem: a device that will
-    // not create an HWND render target (a headless session, a blocked driver, a remote desktop that
-    // never composited). It used to exit with a bare code 3 and nothing in the log.
-    LOGE("render target creation failed (0x%08lx); no settings window", GetLastError());
+    // EnsureTarget logs the HRESULT; this line just records that startup ends here.
+    LOGE("render target creation failed; no settings window");
     return false;
   }
   targetRetries_ = 0;
