@@ -73,6 +73,9 @@ class Engine {
   void RequestRedraw();
   void OnConfigChanged();
   void OnMonitorsChanged();
+  // True once when the render thread has decided the D3D device is dead. The caller (UI thread) is
+  // expected to unmount and let the normal escalation ladder take over.
+  bool TakeDeviceLost();
   // True once when the current item must be replaced (decode failure / protected content).
   bool TakeNeedsNext();
   std::string TakeError();
@@ -146,11 +149,19 @@ class Engine {
   int openedCapH_ = -1;  // output height the current decoder was opened with
   bool openedHw_ = true;  // hardware-decode flag the current decoder was opened with
   std::atomic<int> presentedFrames_{0};  // ++ on the render thread, drained by PollProcessStats
+  unsigned presentFails_ = 0;            // consecutive frames with no successful Present
+  // Set by the render thread when Present has failed for long enough that the D3D device must be
+  // considered dead; read and cleared by the UI thread (health timer), which does the unmount.
+  std::atomic<bool> deviceLost_{false};
   int measuredFps_ = 0;
   int64_t fpsWindowStart_ = 0;
   LONGLONG lastPresentHns_ = 0;
   std::string pauseReason_;
   Status cached_;
+  // Cache for PublishStatusLocked(): the item name is converted to UTF-8 only when the item changes,
+  // not on every presented frame. Guarded by stateMu_ (PublishStatusLocked runs with it held).
+  std::string statusItemId_;
+  std::string statusItemName_;
 
   int failStreak_ = 0;
   bool handlesClosed_ = false;

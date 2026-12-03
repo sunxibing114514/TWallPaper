@@ -1187,6 +1187,16 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       if (wp == kHealthTimerId) {
+        // 渲染设备丢失（TDR、驱动更新、显示模式切换）时 Present 会一直失败：画面停在最后一帧，
+        // 渲染线程却还在按视频帧率空转。渲染线程只置标志，由这里在 UI 线程上卸载并降级。
+        if (engine_.TakeDeviceLost()) {
+          // Consume the flag even when nothing is mounted, so a dead device does not rewrite the log
+          // every three seconds while the retry ladder is backing off.
+          if (mounter_.level() != MountLevel::None) {
+            LOGW("render device lost; unmounting and escalating the mount level");
+            Unmount();
+          }
+        }
         // Explorer 重启、父窗口被销毁、窗口被别的程序 reparent 时 TaskbarCreated 不一定送达，
         // 没有这道检查桌面就会一直停在“没有壁纸”的状态。只动态等级才复挂，避免静态降级后反复重试。
         const MountLevel lvl = mounter_.level();

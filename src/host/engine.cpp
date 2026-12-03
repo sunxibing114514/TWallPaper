@@ -15,6 +15,10 @@
 namespace tw {
 namespace {
 constexpr int kFrameWaitIdleMs = 1000;
+// Consecutive frames without a successful Present before treating the D3D device as dead. Present
+// reports "occluded" and "off" as success, so this only trips on real device loss, and at the usual
+// frame rates it means ~2-3 s of continuous failure before the fallback kicks in.
+constexpr unsigned kDeadDevicePresents = 120;
 }
 
 Engine::Engine(Deps deps) : deps_(deps) {
@@ -109,7 +113,19 @@ void Engine::PublishStatusLocked() {
   s.isVideo = isVideo_;
   s.hwDecode = hwMode_;
   s.decodeMode = decodeMode_;
-  s.itemName = Narrow(item_.name);
+  // This runs on every frame of the render loop. Item name and error only change when the item does,
+  // so the UTF-16 -> UTF-8 conversion (a fresh allocation, 60 times a second for a video) is cached
+  // against the item id instead of being redone for every frame.
+  if (!hasItem_) {
+    statusItemId_.clear();
+    s.itemName.clear();
+  } else if (item_.id != statusItemId_) {
+    statusItemId_ = item_.id;
+    s.itemName = Narrow(item_.name);
+    statusItemName_ = s.itemName;
+  } else {
+    s.itemName = statusItemName_;
+  }
   {
     std::lock_guard<std::mutex> lk(statusMu_);
     s.error = lastError_;
@@ -327,8 +343,10 @@ void Engine::DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, floa
   const Effective& eff = eff_;
   // ForEachWindow keeps the mount/unmount on the UI thread from invalidating the window list while
   // the render thread is iterating it.
+  unsigned windows = 0, presented = 0;
   deps_.mounter->ForEachWindow([&](WallWindow& win) {
     if (!win.rtv()) return;
+    ++windows;
     DrawParams p;
     D3dDevice::ComputeUv(eff.fitMode, win.width(), win.height(), w, h, p);
     p.alpha = 1.0f;
@@ -337,8 +355,26 @@ void Engine::DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, floa
     }
     p.alpha = alpha;
     deps_.d3d->DrawQuad(win.rtv(), win.width(), win.height(), srv, p, !havePrev_);
-    win.Present(true);
+    if (win.Present(true)) ++presented;
   });
+  // A TDR, a driver update or a display change can kill the D3D device. Nothing in the renderer
+  // recovers it, and Present would then fail on every frame: the render thread keeps spinning at the
+  // video frame rate, the picture stays frozen, and a core is pinned for the rest of the session.
+  // Nothing is presented while the wallpaper is off or occluded (Present reports both as success), so
+  // only a run of completely unsuccessful passes is treated as a dead device. Handing the failure to
+  // the host escalates the mount level and restores the user's own wallpaper, which stays usable
+  // instead of showing a dead layer above it.
+  if (presented > 0) {
+    presentFails_ = 0;
+  } else if (windows > 0 && ++presentFails_ >= kDeadDevicePresents) {
+    presentFails_ = 0;
+    // Only the flag is touched here. Unmounting touches the mounter, which the UI thread may be
+    // inside at the same instant, and mutating its state from the render thread would be a race;
+    // the health timer (UI thread) does the unmount and escalation.
+    deviceLost_ = true;
+    LOGE("render device lost: %u consecutive frames without a present", kDeadDevicePresents);
+    RequestRedraw();
+  }
   ++presentedFrames_;
 }
 
@@ -422,6 +458,8 @@ void Engine::SetLowPower(bool on) {
 }
 
 bool Engine::TakeNeedsNext() { return needsNext_.exchange(false); }
+
+bool Engine::TakeDeviceLost() { return deviceLost_.exchange(false); }
 
 void Engine::ThreadMain() {
   SetThreadDescription(GetCurrentThread(), L"TWallPaper.Render");
@@ -517,6 +555,12 @@ void Engine::ThreadMain() {
     if (player_ && playerPaused_) {
       player_->SetPaused(false);
       playerPaused_ = false;
+    }
+    if (deviceLost_) {
+      // The device is gone, so every further Present is wasted work and the picture cannot recover.
+      // Stay idle until the UI thread has rebuilt the mount or fallen back to the user's wallpaper.
+      WaitForSingleObject(wake_, kFrameWaitIdleMs);
+      continue;
     }
     if (!hasItem_ && !needsNext_) {
       WaitForSingleObject(wake_, kFrameWaitIdleMs);
