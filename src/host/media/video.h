@@ -54,6 +54,9 @@ class VideoPlayer {
   // Playback rate for the frame clock. The audio sink cannot time-stretch, so a rate other than
   // 1x suspends audio instead of letting it drift out of sync.
   void SetRate(double rate);
+  // Pause/resume the whole pipeline: freezes the presentation clock at the current position and
+  // stops/starts the audio feeder in sync. Idempotent; only ever called on the render thread.
+  void SetPaused(bool paused);
   UINT width() const { return outW_; }
   UINT height() const { return outH_; }
 
@@ -92,6 +95,9 @@ class VideoPlayer {
   double volume_ = 0.0;
   int targetHeightCap_ = 0;
   double rate_ = 1.0;
+  bool paused_ = false;        // Set by SetPaused(); gates EnsureAudio so a slider tweak cannot
+                               // start sound under a paused picture
+  LONGLONG pausedPos_ = 0;     // clock position captured at pause, restored on resume
 };
 
 }  // namespace tw

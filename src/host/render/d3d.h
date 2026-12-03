@@ -69,6 +69,9 @@ class D3dDevice {
   UINT resetToken_ = 0;
 };
 
+// Sleeps until `targetHns` on the media clock, waiting on the caller's waitable timer. Bounded: a
+// target further than half a second out is treated as bogus and not waited for at all. Returns true
+// only when the target was reached, i.e. when the whole wait elapsed.
 bool WaitUntilHns(LONGLONG targetHns, LONGLONG nowHns, HANDLE timer);
 
 }  // namespace tw

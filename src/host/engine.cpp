@@ -256,6 +256,13 @@ bool Engine::LoadItem(const MediaItem& item, bool fade) {
            p->width(), p->height());
     }
     player_ = std::move(p);
+    playerPaused_ = false;
+    if (paused_) {
+      // Opened while the engine is paused (fullscreen / lock / display-off): stop the fresh clock
+      // and audio feeder now so the new item does not decode or play sound until the engine resumes.
+      player_->SetPaused(true);
+      playerPaused_ = true;
+    }
   } else {
     std::string err;
     if (!deps_.d3d->LoadImage(item.path, image_, &err)) {
@@ -282,6 +289,7 @@ void Engine::CloseMediaLocked() {
     player_->Close();
     player_.reset();
   }
+  playerPaused_ = false;
   image_ = Texture2DRes{};
   decodeMode_ = "none";
   lastPresentHns_ = 0;
@@ -489,6 +497,13 @@ void Engine::ThreadMain() {
       WaitForSingleObject(wake_, INFINITE);
       continue;
     }
+    // Apply pause before the mount check: a paused wallpaper must stop its sound even if the mounter
+    // has temporarily no windows (topology change). SetPaused() only flips paused_ on the UI thread;
+    // the clock and audio feeder must be stopped here, on the render thread that owns the player.
+    if (player_ && paused_ && !playerPaused_) {
+      player_->SetPaused(true);
+      playerPaused_ = true;
+    }
     if (!deps_.mounter->mounted()) {
       WaitForSingleObject(wake_, 500);
       continue;
@@ -496,6 +511,12 @@ void Engine::ThreadMain() {
     if (paused_) {
       WaitForSingleObject(wake_, 250);
       continue;
+    }
+    // Resuming: restart the clock and audio exactly where the pause left them (only once mounted, so
+    // an unmounted wallpaper does not start playing sound for nothing).
+    if (player_ && playerPaused_) {
+      player_->SetPaused(false);
+      playerPaused_ = false;
     }
     if (!hasItem_ && !needsNext_) {
       WaitForSingleObject(wake_, kFrameWaitIdleMs);

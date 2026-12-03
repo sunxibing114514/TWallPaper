@@ -129,6 +129,10 @@ class Engine {
   bool isVideo_ = false;
   bool hwMode_ = false;
   std::unique_ptr<VideoPlayer> player_;
+  // Render-thread-only mirror of whether the current player_ has been paused. The player's clock and
+  // audio feeder must be stopped on the render thread, so SetPaused() only flips paused_ and the loop
+  // here applies the transition to the player.
+  bool playerPaused_ = false;
   Texture2DRes image_;
   Texture2DRes prevCopy_;
   bool havePrev_ = false;

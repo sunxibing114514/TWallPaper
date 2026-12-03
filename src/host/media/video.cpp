@@ -775,6 +775,32 @@ void VideoPlayer::SetRate(double rate) {
   }
 }
 
+// Pause/resume the whole pipeline. The engine's pause flag on its own only stops presenting — the
+// render thread stops calling NextFrame — but the presentation clock keeps running and the audio
+// feeder keeps feeding the sink, so a wallpaper paused for a fullscreen game or a locked session
+// kept playing sound under a frozen picture, and resuming fast-forwarded the video to catch up with
+// the clock that had advanced during the pause. Freezing the clock at the current position fixes
+// both: the picture stops in place and the sound stops with it; resuming restarts the clock (and a
+// fresh audio feeder at that position) exactly where it stopped. Idempotent, and safe to call while
+// an Open() is still on the stack — the engine only ever reaches it on the render thread, after Open
+// has returned.
+void VideoPlayer::SetPaused(bool paused) {
+  if (paused_ == paused) return;
+  paused_ = paused;
+  if (paused) {
+    pausedPos_ = ClockNow();
+    if (clock_) clock_->Stop();
+    CloseAudio();
+    audioOn_ = false;
+  } else {
+    // Restart the clock where it stopped so the picture resumes in sync, then rebuild the audio
+    // feeder at that position. The feeder was torn down on pause, so this also discards any sample
+    // the sink queued while the clock was frozen — no burst of stale audio on resume.
+    if (clock_) clock_->Start(pausedPos_ > 0 ? pausedPos_ : 0);
+    EnsureAudio();
+  }
+}
+
 // A feeder whose thread is wedged in the audio device reports failure; leaking it keeps its thread
 // (and the objects it is still using) alive, which is far better than a crash or a frozen picture.
 void VideoPlayer::CloseAudio() {
@@ -788,7 +814,11 @@ void VideoPlayer::CloseAudio() {
 }
 
 void VideoPlayer::EnsureAudio() {
-  if (audio_ || !wantAudio_ || !clock_ || audioFailed_) return;
+  // paused_: a volume/rate tick or an unmute while paused must not start the feeder — SetPaused()
+  // restarts it in sync on resume instead. audioFailed_: remember the failure, SetAudio() runs on
+  // every config patch (11 Hz during a slider drag) and retrying a dead device that often stalls the
+  // render thread.
+  if (audio_ || !wantAudio_ || !clock_ || audioFailed_ || paused_) return;
   if (std::fabs(rate_ - 1.0) >= 0.001) return;  // audio cannot follow a non-1x picture
   audio_ = std::make_unique<AudioFeeder>();
   LONGLONG pos = 0;

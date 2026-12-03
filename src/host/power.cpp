@@ -63,8 +63,15 @@ void PowerMonitor::HandlePowerBroadcast(WPARAM wp, LPARAM lp) {
   } else if (wp == PBT_APMSUSPEND) {
     displayOff_ = true;
     if (notify_) notify_();
-  } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+  } else if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND ||
+             wp == PBT_APMRESUMECRITICAL) {
+    // Wake-up clears the display-off flag: PBT_APMSUSPEND set it, and Refresh() only re-queries the
+    // fullscreen and battery state, so without this the wallpaper stayed frozen ("paused") for the
+    // rest of the session after the machine was put to sleep. If the screen really is still off, the
+    // console display-state notification that follows sets it again.
+    displayOff_ = false;
     Refresh();
+    if (notify_) notify_();
   }
 }
 

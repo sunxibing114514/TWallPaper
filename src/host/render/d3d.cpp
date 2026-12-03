@@ -380,10 +380,18 @@ bool WaitUntilHns(LONGLONG targetHns, LONGLONG nowHns, HANDLE timer) {
   LONGLONG delta = targetHns - nowHns;
   if (delta <= 0) return false;
   if (!timer) return false;
+  // One wait is a whole frame, not a poll: the old cap of 50 ms still returned `true` after a
+  // truncated wait, so a frame that was due 66 ms out — anything below ~20 fps, or any video played
+  // at 0.5x — was presented up to a frame early. The result ran fast and drifted away from the audio,
+  // which is paced by the presentation clock. A target further out than half a second is not a frame
+  // boundary but a bogus timestamp or a clock that restarted: report "not waited" so the caller
+  // presents now instead of parking the render thread on a frozen wallpaper.
+  constexpr LONGLONG kMaxWaitHns = 5000000ll;  // 500 ms
+  if (delta > kMaxWaitHns) return false;
   LARGE_INTEGER due;
   due.QuadPart = -delta;  // negative = relative, 100ns units
   if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) return false;
-  WaitForSingleObject(timer, (DWORD)std::min<LONGLONG>(50, delta / 10000 + 2));
+  WaitForSingleObject(timer, (DWORD)(delta / 10000 + 2));
   return true;
 }
 
