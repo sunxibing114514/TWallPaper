@@ -269,6 +269,7 @@ bool App::InitGraphics() {
     scroll_ = 0;
     KickAnimation();
   };
+  actions_.hwnd = hwnd_;
   return true;
 }
 
@@ -507,6 +508,19 @@ void App::OnSnapshot(Json& msg) {
   }
   if (state_.selectedFolder.empty() && !state_.cfg.folders.empty())
     state_.selectedFolder = state_.cfg.folders[0].id;
+  // A folder that was just added: switch to its grid as soon as the Host reports it, so the pick
+  // visibly does something instead of dropping the user back on the library list.
+  if (!pendingFolderPath_.empty()) {
+    for (const auto& f : state_.cfg.folders) {
+      if (f.path == pendingFolderPath_) {
+        state_.selectedFolder = f.id;
+        page_ = kPageFolder;
+        scroll_ = 0;
+        pendingFolderPath_.clear();
+        break;
+      }
+    }
+  }
 }
 
 void App::OnConfigOnly(const Json& cfgJson) {
@@ -1021,6 +1035,25 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       closeRequested_ = false;
       PerformClose();
       return 0;
+    case kMsgPickFolder: {
+      // Runs from the message loop, not from the paint pass: the modal picker never runs with a
+      // half-drawn page behind it, and everything that follows (add_folder, snapshot, page switch)
+      // is applied to a finished frame instead of mutating state mid-pass.
+      std::wstring dir = PickFolder();
+      if (!dir.empty()) {
+        Json a = Json::MakeObject();
+        const std::string path = Narrow(dir);
+        a.Set("path", path);
+        Command("add_folder", std::move(a));
+        // The folder id is assigned by the Host, so the page switch happens in OnSnapshot once the
+        // config that contains it arrives. Without this the user picked a folder and stayed on the
+        // library list, which looked like the picker had done nothing at all.
+        pendingFolderPath_ = path;
+        Toast(L"已添加文件夹，正在读取…");
+      }
+      RequestRepaint();
+      return 0;
+    }
     case kMsgShowSettings:
       BringToFront();
       return 0;
@@ -1129,6 +1162,13 @@ LRESULT App::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
     case WM_KEYDOWN:
+      // Esc always closes the panel. The window has no caption (it is drawn by the UI), so the only
+      // other way out is the ✕ button or Alt+F4 — and a user who cannot find either reported the
+      // window as "无法关闭".
+      if (wp == VK_ESCAPE) {
+        RequestClose();
+        return 0;
+      }
       input_.key = (int)wp;
       input_.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
       KickAnimation();

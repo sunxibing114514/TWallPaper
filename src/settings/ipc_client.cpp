@@ -165,7 +165,7 @@ void IpcClient::Hello() {
   Json p = Json::MakeObject();
   p.Set("proto", 1);
   p.Set("pid", (int)GetCurrentProcessId());
-  p.Set("clientVersion", "1.0.1");
+  p.Set("clientVersion", "1.0.2");
   Send(IpcMake("hello", p));
 }
 

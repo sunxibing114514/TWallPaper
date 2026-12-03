@@ -66,6 +66,7 @@ struct Actions {
   std::function<void(const char*, Json)> command;
   std::function<void(const std::wstring&)> toast;
   std::function<void(int)> goPage;
+  HWND hwnd = nullptr;  // for posting work that must not run inside the paint pass
 };
 
 // Draws one page at (x,y) with width w; returns the content height.

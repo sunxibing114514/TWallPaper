@@ -23,6 +23,7 @@ class Tray {
   bool Add(HWND owner, HICON icon, const std::wstring& tip);
   void Remove();
   void SetTip(const std::wstring& tip);
+  bool added() const { return added_; }
   // Shows the context menu; returns false if the user dismissed it.
   void ShowMenu(POINT pt, bool wallpaperOn, bool rotationPaused, bool autostart);
 

@@ -126,6 +126,9 @@ class App {
   ULONGLONG toastUntil_ = 0;
   bool closeAfterQuit_ = false;
   int attachPid_ = 0;
+  // Set by the deferred folder picker, consumed by the next snapshot: the Host assigns the folder
+  // id, so the page cannot be switched until the config that carries it has landed.
+  std::string pendingFolderPath_;
   // A timer cannot report a stuck UI thread; this watchdog runs outside it and logs which message
   // never came back, so a "卡死" report points at a specific handler instead of a guess.
   std::atomic<unsigned long long> uiTick_{0};

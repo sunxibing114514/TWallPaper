@@ -26,6 +26,10 @@ constexpr UINT_PTR kHealthTimerId = 3;  // 3 秒一次：确认壁纸窗口还�
 constexpr UINT_PTR kSaveTimerId = 4;    // 配置写盘合并：拖动滑块时不每帧 fsync
 constexpr UINT_PTR kSnapshotTimerId = 5;  // 快照合并：扫描/导入时一次事件一条消息，不是每条一条
 constexpr UINT_PTR kThumbTimerId = 6;     // 缩略图事件合并：一次扫描会生成上千个，合并成每 200ms 一条
+// The tray icon is the only way to stop the wallpaper or to quit: NIM_ADD fails when the shell is
+// still starting up (or when explorer is restarting), and a failed add used to be permanent.
+constexpr UINT_PTR kTrayRetryTimerId = 7;
+constexpr int kTrayRetryMax = 15;  // 15 x 2 s: a shell that has not answered in 30 s is not coming
 constexpr ULONGLONG kMountRetryCooldownMs = 20000;  // 挂载失败后的退避，见 EnsureMountedIfNeeded
 // A message that occupies the UI thread this long is what makes the desktop, the tray menu and the
 // settings panel look frozen; log it with the message id so it can be found in a log after a report.
@@ -200,7 +204,7 @@ bool HostApp::Init() {
 
   StartWatching();
 
-  if (cfg_.GetSnapshot().trayIconEnabled) tray_.Add(hwnd_, nullptr, L"TWallPaper");
+  if (cfg_.GetSnapshot().trayIconEnabled) EnsureTrayIcon(hwnd_);
 
   power_ = std::make_unique<PowerMonitor>();
   power_->Start(hwnd_, [this] { UpdatePowerState(); });
@@ -266,7 +270,9 @@ void HostApp::Shutdown() {
     if (perfTimer_) KillTimer(hwnd_, (UINT_PTR)kPerfTimerId);
     KillTimer(hwnd_, kHealthTimerId);
     KillTimer(hwnd_, kSaveTimerId);
+    if (trayRetryTimer_) KillTimer(hwnd_, kTrayRetryTimerId);
   }
+  trayRetryTimer_ = 0;
   rotationTimer_ = 0;
   perfTimer_ = 0;
   if (power_) power_->Stop();
@@ -629,6 +635,35 @@ void HostApp::UpdatePowerState() {
   engine_->SetLowPower(power_->onBattery());
 }
 
+void HostApp::EnsureTrayIcon(HWND owner) {
+  if (tray_.Add(owner, nullptr, L"TWallPaper")) {
+    trayRetries_ = 0;
+    if (trayRetryTimer_) {
+      KillTimer(hwnd_, kTrayRetryTimerId);
+      trayRetryTimer_ = 0;
+    }
+    UpdateTrayState();
+    return;
+  }
+  LOGE("tray icon could not be added (shell not ready?)");
+  if (!trayRetryTimer_) trayRetryTimer_ = SetTimer(owner, kTrayRetryTimerId, 2000, nullptr);
+}
+
+void HostApp::RetryTrayIcon() {
+  if (!cfg_.GetSnapshot().trayIconEnabled) {
+    if (trayRetryTimer_) KillTimer(hwnd_, kTrayRetryTimerId);
+    trayRetryTimer_ = 0;
+    return;
+  }
+  if (++trayRetries_ > kTrayRetryMax) {
+    LOGW("tray icon still unavailable after %d retries; giving up", trayRetries_ - 1);
+    if (trayRetryTimer_) KillTimer(hwnd_, kTrayRetryTimerId);
+    trayRetryTimer_ = 0;
+    return;
+  }
+  EnsureTrayIcon(hwnd_);
+}
+
 void HostApp::UpdateTrayState() {
   const Config snap = cfg_.GetSnapshot();
   std::wstring tip = L"TWallPaper";
@@ -683,7 +718,7 @@ void HostApp::SetAutostartReg(bool on) {
 
 Json HostApp::BuildWelcome() {
   Json p = Json::MakeObject();
-  p.Set("hostVersion", "1.0.1");
+  p.Set("hostVersion", "1.0.2");
   p.Set("topology", TopologyName(mounter_.topology()));
   p.Set("mountLevel", MountLevelName(mounter_.level()));
   Json caps = Json::MakeObject();
@@ -1046,9 +1081,12 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
     if (snap.autostart != before.autostart) SetAutostartReg(snap.autostart);
     if (snap.trayIconEnabled != before.trayIconEnabled) {
       if (snap.trayIconEnabled)
-        tray_.Add(hwnd_, nullptr, L"TWallPaper");
-      else
+        EnsureTrayIcon(hwnd_);
+      else {
+        if (trayRetryTimer_) KillTimer(hwnd_, kTrayRetryTimerId);
+        trayRetryTimer_ = 0;
         tray_.Remove();
+      }
     }
     if (snap.wallpaperEnabled != before.wallpaperEnabled) {
       ApplyEnabled(snap.wallpaperEnabled);
@@ -1103,7 +1141,7 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
   uiLastMsg_.store(msg, std::memory_order_relaxed);
   if (msg == taskbarCreatedMsg_ && taskbarCreatedMsg_) {
     LOGI("TaskbarCreated: explorer restarted, remounting");
-    if (cfg_.GetSnapshot().trayIconEnabled) tray_.Add(h, nullptr, L"TWallPaper");
+    if (cfg_.GetSnapshot().trayIconEnabled) EnsureTrayIcon(h);
     PostPack(h, [this] {
       healthRetries_ = 0;
       RemountDesktop();
@@ -1170,6 +1208,10 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (thumbTimer_) KillTimer(h, kThumbTimerId);
         thumbTimer_ = 0;
         BroadcastEvent("thumb", Json());
+        return 0;
+      }
+      if (wp == kTrayRetryTimerId) {
+        RetryTrayIcon();
         return 0;
       }
       // An unknown timer id (a stale WM_TIMER after a KillTimer) used to `break` out of the switch

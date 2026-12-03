@@ -24,6 +24,18 @@ bool Tray::Add(HWND owner, HICON icon, const std::wstring& tip) {
   nid_.guidItem = kTrayGuid;
   tip_ = tip;
   added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+  if (!added_) {
+    // A GUID icon that a previous session registered and did not remove (crash, logoff) makes
+    // NIM_ADD fail until the shell drops the stale entry. Fall back to a plain, un-identified icon:
+    // an icon without its remembered position beats no icon at all — without the tray icon the user
+    // has no way to stop the wallpaper or to quit the Host.
+    const DWORD err = GetLastError();
+    nid_.uFlags &= ~NIF_GUID;
+    nid_.guidItem = GUID{};
+    added_ = Shell_NotifyIconW(NIM_ADD, &nid_) != FALSE;
+    LOGW("tray NIM_ADD with GUID failed (%lu), fallback without GUID: %s", err,
+         added_ ? "ok" : "failed");
+  }
   if (added_) {
     nid_.uVersion = NOTIFYICON_VERSION_4;
     Shell_NotifyIconW(NIM_SETVERSION, &nid_);

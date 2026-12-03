@@ -349,6 +349,13 @@ void Engine::TickVideoLocked() {
     return;
   }
   failStreak_ = 0;
+  // The reader can hand back the same sample twice (stream tick, or a decoder that is behind the
+  // clock). Drawing it again costs a full-window blend plus a vblank wait for a picture that is
+  // already on screen, which is what makes a video wallpaper eat a core while looking stuck.
+  if (ts == lastPresentHns_ && fadeMs_ == 0 && !havePrev_) {
+    WaitForSingleObject(wake_, 4);
+    return;
+  }
   const int fpsCap = fpsCap_;
   if (fpsCap > 0 && lastPresentHns_ > 0) {
     const LONGLONG interval = 10000000ll / fpsCap;

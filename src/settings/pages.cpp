@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/util.h"
+#include "common/window_msg.h"
 
 namespace tw {
 namespace {
@@ -139,14 +140,12 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
     st.removeConfirmId.clear();
   p.title(L"媒体库", L"只保存文件夹路径引用，不复制、不改名、不转码。");
   if (ui.button(p.id(), {x, p.y, x + 150, p.y + 40}, L"添加文件夹", BtnStyle::Filled)) {
-    std::wstring dir = st.pickFolder ? st.pickFolder() : L"";
-    if (!dir.empty()) {
-      act.command("add_folder", [&] {
-        Json a = Json::MakeObject();
-        a.Set("path", Narrow(dir));
-        return a;
-      }());
-    }
+    // The picker is a modal dialog and runs a nested message loop. Opening it from inside the paint
+    // pass leaves a snapshot queued behind the dialog (applied mid-pass, half-built page) and, if
+    // a scan finishes first, a folder page laid out from a library that has not landed yet. Post
+    // the picker instead: the frame is finished, the modal pumps on top of it, and the result comes
+    // back as a message handled after the pass is over.
+    PostMessage(act.hwnd, tw::kMsgPickFolder, 0, 0);
   }
   p.y += 54;
 
@@ -645,11 +644,11 @@ float PerformancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& ac
 float AboutPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                 float w, int page) {
   Pager p{ui, pal, st, act, x, y, w, page * 1000};
-  p.title(L"关于 TWallPaper", L"MIT 风格自用构建 · 版本 1.0.1");
+  p.title(L"关于 TWallPaper", L"MIT 风格自用构建 · 版本 1.0.2");
   const Json& caps = st.welcome["caps"];
   const Json& os = st.welcome["os"];
   std::vector<std::pair<std::wstring, std::wstring>> rows = {
-      {L"Host 版本", Utf8ToWide(st.welcome["hostVersion"].AsString("1.0.1"))},
+      {L"Host 版本", Utf8ToWide(st.welcome["hostVersion"].AsString("1.0.2"))},
       {L"系统 build", FormatW(L"%d", os["build"].AsInt(0))},
       {L"Media Foundation", caps["mf"].AsBool(true) ? L"可用" : L"不可用"},
       {L"硬件解码", caps["hwDecode"].AsBool(true) ? L"可用" : L"仅软件"},

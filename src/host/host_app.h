@@ -52,6 +52,10 @@ class HostApp {
   void SetAutostartReg(bool on);
   void UpdateRotationTimer();
   void UpdateTrayState();
+  // Adds the tray icon, and retries on a timer when the shell is not ready yet: without the icon
+  // there is no way to stop the wallpaper or to quit.
+  void EnsureTrayIcon(HWND owner);
+  void RetryTrayIcon();
   void UpdatePowerState();
   void ApplyEnabled(bool on);
   void RebuildPlaylist();
@@ -116,6 +120,8 @@ class HostApp {
   bool haveSavedWallpaper_ = false;  // we touched HKCU/desktop wallpaper -> must restore on exit
   std::wstring savedWallpaper_;
   ULONGLONG mountFailedAt_ = 0;  // GetTickCount64 of the last failed MountDesktop(); 0 = never
+  int trayRetries_ = 0;          // failed NIM_ADD attempts since the last success
+  UINT_PTR trayRetryTimer_ = 0;
 };
 
 }  // namespace tw
