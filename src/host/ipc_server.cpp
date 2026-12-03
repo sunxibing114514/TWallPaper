@@ -53,14 +53,25 @@ void IpcServer::Stop() {
   running_ = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (listening_) {
-      // Unblocks ConnectNamedPipe in the accept thread.
-      DisconnectNamedPipe(listening_);
-      CloseHandle(listening_);
-      listening_ = nullptr;
-    }
+    // Only *interrupt* the pending ConnectNamedPipe here; the accept thread owns the handle and is the
+    // only one that closes it. Closing it from this side raced the thread: on the paths where the
+    // accept thread had not yet published the handle it read back nullptr, and where it had, the
+    // thread closed an already-closed handle afterwards (a double close can destroy an unrelated
+    // recycled handle).
+    if (listening_) DisconnectNamedPipe(listening_);
   }
-  if (accept_.joinable()) accept_.join();
+  if (accept_.joinable()) {
+    // DisconnectNamedPipe alone does not always complete a ConnectNamedPipe that has no client yet;
+    // without CancelSynchronousIo the join below hangs at exit and the Host never quits. Cancelling
+    // once is not enough either: the accept thread can enter ConnectNamedPipe just after the cancel,
+    // so keep interrupting until it is actually out (it exits on the first pass where running_ is
+    // false, so this is a couple of iterations, bounded at ~2 s).
+    for (int i = 0; i < 100; ++i) {
+      CancelSynchronousIo(accept_.native_handle());
+      if (WaitForSingleObject(accept_.native_handle(), 20) == WAIT_OBJECT_0) break;
+    }
+    accept_.join();
+  }
 
   std::map<int, std::shared_ptr<Session>> copy;
   {
@@ -85,6 +96,10 @@ void IpcServer::Stop() {
     if (s.stopEvent) {
       CloseHandle(s.stopEvent);
       s.stopEvent = nullptr;
+    }
+    if (s.startEvent) {
+      CloseHandle(s.startEvent);
+      s.startEvent = nullptr;
     }
   }
 }
@@ -123,16 +138,22 @@ void IpcServer::AcceptLoop() {
     }
     {
       std::lock_guard<std::mutex> lk(mu_);
+      if (!running_) {
+        // Stop() came and went while this instance was being created: it cannot have seen the handle,
+        // so this thread must drop it instead of entering a ConnectNamedPipe that nobody will cancel.
+        CloseHandle(pipe);
+        break;
+      }
       listening_ = pipe;
     }
     BOOL ok = ConnectNamedPipe(pipe, nullptr);
     DWORD err = ok ? 0 : GetLastError();
     {
       std::lock_guard<std::mutex> lk(mu_);
-      listening_ = nullptr;
+      if (listening_ == pipe) listening_ = nullptr;
     }
     if (!running_) {
-      CloseHandle(pipe);
+      CloseHandle(pipe);  // the only close on this handle: see Stop()
       break;
     }
     if (!ok && err != ERROR_PIPE_CONNECTED) {
@@ -143,6 +164,7 @@ void IpcServer::AcceptLoop() {
     session->pipe = pipe;
     session->writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     session->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    session->startEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     int id = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
@@ -153,6 +175,9 @@ void IpcServer::AcceptLoop() {
     if (onConnect_) onConnect_(id, true);
     session->writer = std::thread([this, id, session] { WriterLoop(id, session); });
     session->reader = std::thread([this, id, session] { ReaderLoop(id, session); });
+    // Both members now hold their threads; only now may the reader reach DropSession(), which reads
+    // session->reader.joinable(). Signalling after the assignments closes that window.
+    if (session->startEvent) SetEvent(session->startEvent);
   }
   if (sd) LocalFree(sd);
 }
@@ -192,6 +217,13 @@ void IpcServer::WriterLoop(int id, std::shared_ptr<Session> session) {
 }
 
 void IpcServer::ReaderLoop(int id, std::shared_ptr<Session> session) {
+  // Wait until the accept thread has stored this thread into session->reader (see its SetEvent), or
+  // until the session is being torn down: DropSession() inspects that member, and touching it while it
+  // is still being assigned is a data race that can end in std::terminate.
+  {
+    HANDLE waits[2] = {session->startEvent, session->stopEvent};
+    if (waits[0] && waits[1]) WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+  }
   std::string frame;
   while (running_ && !session->dead && session->pipe && IpcReadFrame(session->pipe, frame)) {
     Json msg;
@@ -234,17 +266,26 @@ void IpcServer::DropSession(int id) {
     else
       s->writer.join();
   }
-  if (s->pipe) {
-    CloseHandle(s->pipe);
-    s->pipe = nullptr;
-  }
-  if (s->writeEvent) {
-    CloseHandle(s->writeEvent);
-    s->writeEvent = nullptr;
-  }
-  if (s->stopEvent) {
-    CloseHandle(s->stopEvent);
-    s->stopEvent = nullptr;
+  // Both threads are joined at this point, so nothing else can be using the handles. They are closed
+  // under qMu because Send() signals writeEvent while holding that same lock.
+  {
+    std::lock_guard<std::mutex> lk(s->qMu);
+    if (s->pipe) {
+      CloseHandle(s->pipe);
+      s->pipe = nullptr;
+    }
+    if (s->writeEvent) {
+      CloseHandle(s->writeEvent);
+      s->writeEvent = nullptr;
+    }
+    if (s->stopEvent) {
+      CloseHandle(s->stopEvent);
+      s->stopEvent = nullptr;
+    }
+    if (s->startEvent) {
+      CloseHandle(s->startEvent);
+      s->startEvent = nullptr;
+    }
   }
   if (onConnect_) onConnect_(id, false);
   LOGI("ipc session %d closed", id);
@@ -258,13 +299,16 @@ void IpcServer::Send(int sessionId, const std::string& frame) {
     if (it == sessions_.end()) return;
     s = it->second;
   }
-  if (s->dead || !s->writeEvent) return;
+  // Signal under qMu, the same lock DropSession closes the handle under: otherwise a send that had
+  // just looked the session up could SetEvent a handle that was closed (and possibly recycled) in
+  // between, i.e. signal some unrelated object in this or another process.
   {
     std::lock_guard<std::mutex> lk(s->qMu);
+    if (s->dead || !s->writeEvent) return;
     if (s->queue.size() >= kMaxQueuedFrames) s->queue.pop_front();  // keep the newest state
     s->queue.push_back(frame);
+    SetEvent(s->writeEvent);
   }
-  SetEvent(s->writeEvent);
 }
 
 void IpcServer::Broadcast(const std::string& frame) { BroadcastExcept(-1, frame); }

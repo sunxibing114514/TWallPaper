@@ -39,6 +39,11 @@ class IpcServer {
     std::thread writer;
     HANDLE writeEvent = nullptr;
     HANDLE stopEvent = nullptr;
+    // Released by the accept thread once `reader` has been assigned. The reader thread checks
+    // `reader.joinable()` when it cleans up (DropSession), so it must not start before that member
+    // holds it: a client that connects and immediately disconnects raced the assignment, which is UB
+    // and can end in std::terminate (a joinable std::thread destroyed without join/detach).
+    HANDLE startEvent = nullptr;
     std::mutex qMu;
     std::deque<std::string> queue;
     std::atomic<bool> dead{false};

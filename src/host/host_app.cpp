@@ -30,6 +30,9 @@ constexpr UINT_PTR kThumbTimerId = 6;     // 缩略图事件合并：一次扫�
 // The tray icon is the only way to stop the wallpaper or to quit: NIM_ADD fails when the shell is
 // still starting up (or when explorer is restarting), and a failed add used to be permanent.
 constexpr UINT_PTR kTrayRetryTimerId = 7;
+// NIN_POPUP as sent under NOTIFYICON_VERSION_4. Spelled out because it is missing from some SDK
+// headers — and it is WM_USER + 6, not WM_APP + 6.
+constexpr UINT kNinPopup = WM_USER + 6;
 constexpr int kTrayRetryMax = 15;  // 15 x 2 s: a shell that has not answered in 30 s is not coming
 constexpr ULONGLONG kMountRetryCooldownMs = 20000;  // 挂载失败后的退避，见 EnsureMountedIfNeeded
 // A message that occupies the UI thread this long is what makes the desktop, the tray menu and the
@@ -1276,9 +1279,10 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
           lastClick = now;
           OpenSettings();
         }
-      } else if (ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP || ev == (WM_APP + 6) /* NIN_POPUP */) {
-        // WM_APP+6 is NIN_POPUP (Shift+F10 / Menu key on the tray icon) under NOTIFYICON_VERSION_4;
-        // spelled out because the SDK header does not always define the name.
+      } else if (ev == WM_CONTEXTMENU || ev == WM_RBUTTONUP || ev == kNinPopup) {
+        // Under NOTIFYICON_VERSION_4 the shell reports Shift+F10 / the Menu key as NIN_POPUP, which is
+        // WM_USER + 6. This compared against WM_APP + 6, so that path never matched and the keyboard
+        // menu never opened.
         POINT pt;
         GetCursorPos(&pt);
         tray_.ShowMenu(pt, cfg_.GetSnapshot().wallpaperEnabled, rotationPaused_,
@@ -1288,7 +1292,10 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND: {
       const UINT id = LOWORD(wp);
-      if (id >= Tray::kMenuBase && id < Tray::kMenuBase + 100) {
+      // Tray commands are posted as kMenuBase + Command, and Command starts at 100. The bound used to
+      // be "id < kMenuBase + 100", which is exactly where the generated range begins, so every item
+      // was rejected and the whole tray menu (关闭壁纸 / 下一张 / 开机自启 / 退出) did nothing.
+      if (id > Tray::kMenuBase && id <= Tray::kMenuBase + Tray::kCmdExit) {
         switch (id - Tray::kMenuBase) {
           case Tray::kCmdOpenSettings: OpenSettings(); break;
           case Tray::kCmdToggleWallpaper: {

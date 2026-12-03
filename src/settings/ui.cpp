@@ -176,9 +176,13 @@ float Ui::textHeight(const std::wstring& s, float size, float width, bool wrap) 
 std::wstring Ui::ellipsize(const std::wstring& s, float size, float width) {
   if (s.empty() || width <= 0.0f) return s;
   // Cheap pre-check first: laying out every visible label each frame just to learn that it fits
-  // was measurably expensive on a 200-item grid. CJK glyphs are ~1em wide, Latin ~0.55em.
+  // was measurably expensive on a 200-item grid. CJK glyphs are ~1em wide, Latin ~0.55em — but the
+  // estimate must never understate a string, or this returns text that does not fit and text() clips
+  // its tail mid-glyph (exactly the symptom the function exists to prevent). Wide Latin (W, M) is
+  // ~0.97em, so everything that is not CJK is charged a full em: the memoised path below absorbs the
+  // few extra layouts that costs.
   float est = 0.0f;
-  for (wchar_t c : s) est += (c >= 0x2E80 ? 1.0f : 0.55f) * size;
+  for (wchar_t c : s) est += (c >= 0x2E80 ? 1.0f : 1.0f) * size;
   if (est <= width * 0.98f) return s;
   // Everything past this point costs several text layouts. The same path/name is asked for on every
   // frame (and every mouse move repaints), so the result is memoised per (text, size, width).
@@ -402,7 +406,11 @@ bool Ui::slider(int id, Rect r, float& value, float minV, float maxV, const std:
   Rect track{r.l, (r.t + r.b) * 0.5f - 2, r.r, (r.t + r.b) * 0.5f + 2};
   bool changed = false;
   const bool hit = r.contains(in_.x, in_.y) && reachable(in_.x, in_.y);
-  if (in_.down && (activeId_ == id || (hit && activeId_ == 0))) {
+  // The grab has to start on a press that landed on this slider. `hit && activeId_ == 0` alone is true
+  // on every frame the button is held after a press that missed every widget, so dragging across the
+  // page from the background used to rewrite the value (and patch the config) without ever pressing
+  // the slider.
+  if (in_.down && (activeId_ == id || (in_.pressed && hit && activeId_ == 0))) {
     if (in_.pressed && hit) {
       activeId_ = id;
       focusId = id;

@@ -30,9 +30,16 @@ bool PowerMonitor::Start(HWND owner, Notify notify) {
                                                     DEVICE_NOTIFY_WINDOW_HANDLE);
   powerNotify_ =
       RegisterPowerSettingNotification(owner, &GUID_ACDC_POWER_SOURCE, DEVICE_NOTIFY_WINDOW_HANDLE);
-  WTSRegisterSessionNotification(owner, NOTIFY_FOR_THIS_SESSION);
+  // These three used to fail silently. A missing display/AC notification only costs battery-aware
+  // pausing, but a missing WinEvent hook kills fullscreen detection outright (Refresh() is only re-run
+  // from it and on resume), and "pause on fullscreen" would just stop working with nothing in the log.
+  if (!displayNotify_ || !powerNotify_)
+    LOGW("power notification registration failed (%lu)", GetLastError());
+  if (!WTSRegisterSessionNotification(owner, NOTIFY_FOR_THIS_SESSION))
+    LOGW("session notification registration failed (%lu)", GetLastError());
   fgHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                             ForegroundProc, 0, 0, WINEVENT_OUTOFCONTEXT);
+  if (!fgHook_) LOGW("foreground hook failed (%lu); fullscreen detection disabled", GetLastError());
   Refresh();
   return true;
 }

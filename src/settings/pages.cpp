@@ -136,7 +136,7 @@ const Json* FolderStatusOf(const SettingsState& st, const std::string& id) {
 
 float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                   float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   // Expire the "confirm remove" arming so an old click cannot delete a folder minutes later.
   if (!st.removeConfirmId.empty() && GetTickCount64() - st.removeConfirmAt > 5000)
     st.removeConfirmId.clear();
@@ -229,7 +229,7 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
 
 float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                  float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   if (st.selectedFolder.empty() && !st.cfg.folders.empty()) st.selectedFolder = st.cfg.folders[0].id;
   if (ui.button(p.id(), {x, y, x + 90, y + 34}, L"← 返回", BtnStyle::Text)) act.goPage(kPageLibrary);
   p.y += 40;
@@ -354,7 +354,7 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
 
 float RotationPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                    float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   p.title(L"轮播", L"间隔、顺序、过渡与跨文件夹策略。");
   bool enabled = st.cfg.rotation.enabled;
   p.switchRow(L"启用轮播", L"关闭后只显示当前媒体", enabled, {"rotation", "enabled"});
@@ -420,7 +420,7 @@ float RotationPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
 
 float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                    float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   p.title(L"播放与画质", L"总开关、音量、分辨率/帧率上限、硬解与省电策略。");
 
   // One patch is enough: the Host's patch handler already applies the master switch (and does the
@@ -518,7 +518,7 @@ float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
 
 float WatchingPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                    float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   p.title(L"监视与导入", L"ReadDirectoryChangesW 事件驱动，无轮询。");
   bool watch = st.cfg.watchEnabled;
   p.switchRow(L"自动识别文件夹变化", L"新增/删除/重命名/修改实时入库", watch, {"watchEnabled"});
@@ -558,7 +558,7 @@ float WatchingPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
 
 float AppearancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                      float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   p.title(L"外观", L"MD3 色彩体系；Win10 不使用 Mica/Acrylic，背景为自绘 surface 色。");
   int theme = st.cfg.appearance.themeMode == "light" ? 1
               : (st.cfg.appearance.themeMode == "dark" ? 2 : 0);
@@ -592,7 +592,7 @@ float AppearancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act
 
 float BehaviorPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                    float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   p.title(L"行为", L"关闭设置面板后的行为、开机自启与托盘。");
   int close = st.cfg.closeUiBehavior == "exit_all" ? 1 : 0;
   Rect cr = p.row(66);
@@ -618,7 +618,7 @@ float BehaviorPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
 
 float PerformancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                       float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   p.title(L"性能", L"Host 进程实时指标（仅当设置面板打开时采样）。");
   const Json& perf = st.snapshot["perf"];
   struct Row {
@@ -654,7 +654,7 @@ float PerformancePage(Ui& ui, const Palette& pal, SettingsState& st, Actions& ac
 
 float AboutPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, float x, float y,
                 float w, int page) {
-  Pager p{ui, pal, st, act, x, y, w, page * 1000};
+  Pager p{ui, pal, st, act, x, y, w, page * 1000 + 1};
   p.title(L"关于 TWallPaper", L"MIT 风格自用构建 · 版本 " TW_VERSION_W);
   const Json& caps = st.welcome["caps"];
   const Json& os = st.welcome["os"];
