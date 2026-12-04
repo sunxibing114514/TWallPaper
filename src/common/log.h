@@ -7,6 +7,9 @@ enum LogLevel { kLogInfo = 0, kLogWarn = 1, kLogErr = 2 };
 
 void LogInit(const wchar_t* appTag);
 void LogShutdown();
+// Logs std::terminate and unhandled SEH exceptions (with a module-relative backtrace) instead of
+// dying silently. Install once per process, right after LogInit.
+void InstallCrashHandlers();
 void LogMsg(LogLevel level, const char* fmt, ...);
 void LogMsgW(LogLevel level, const wchar_t* fmt, ...);
 // Last N lines (for the About/Performance page diagnostics).

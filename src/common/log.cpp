@@ -1,10 +1,16 @@
 #include "log.h"
 
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <string>
+#include <vector>
+
+#include <windows.h>
 
 #include "paths.h"
 #include "util.h"
@@ -124,6 +130,44 @@ std::string LogTail(int maxLines) {
     out += '\n';
   }
   return out;
+}
+
+// Called when the process is about to die. The logger mutex may well be held by the thread that
+// crashed, so this writes straight to the file without taking it - a garbled line beats none.
+void CrashLine(const char* what, const void* addr) {
+  if (!g_file) return;
+  const HMODULE base = GetModuleHandleW(nullptr);
+  const unsigned off = addr ? (unsigned)((uintptr_t)addr - (uintptr_t)base) : 0;
+  std::vector<void*> stack(32);
+  const USHORT n = CaptureStackBackTrace(0, (unsigned)stack.size(), stack.data(), nullptr);
+  char buf[512];
+  snprintf(buf, sizeof(buf), "CRASH %s on thread %lu, code/addr %p (module+0x%x)", what,
+           (unsigned long)GetCurrentThreadId(), addr, off);
+  fputs(buf, g_file);
+  fputc('\n', g_file);
+  for (USHORT i = 0; i < n; ++i) {
+    const unsigned so = (unsigned)((uintptr_t)stack[i] - (uintptr_t)base);
+    snprintf(buf, sizeof(buf), "CRASH   #%-2d module+0x%x", i, so);
+    fputs(buf, g_file);
+    fputc('\n', g_file);
+  }
+  fflush(g_file);
+}
+
+void InstallCrashHandlers() {
+  std::set_terminate([] {
+    CrashLine("std::terminate (unhandled C++ exception or std::terminate)", nullptr);
+    fflush(g_file);
+    abort();  // keep the original exit code so WER still records it
+  });
+  SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* ep) -> LONG {
+    const DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    const void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    char buf[256];
+    snprintf(buf, sizeof(buf), "unhandled exception 0x%08lx", (unsigned long)code);
+    CrashLine(buf, addr);
+    return EXCEPTION_CONTINUE_SEARCH;
+  });
 }
 
 }  // namespace tw

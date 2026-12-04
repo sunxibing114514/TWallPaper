@@ -83,6 +83,7 @@ jobs:
           path: |
             build/bin/*.exe
             build/bin/*.pdb
+            build/**/*.pdb
           if-no-files-found: error
 
       # 失败时的现场：日志作为普通 artifact 上传（不再往仓库里推 ci-log 分支）。

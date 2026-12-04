@@ -29,6 +29,7 @@ bool LaunchedFromAutostart() {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
   tw::LogInit(L"host");
+  tw::InstallCrashHandlers();
   if (!tw::EnsureOsSupported(LaunchedFromAutostart())) {
     tw::LogShutdown();
     return 1;
