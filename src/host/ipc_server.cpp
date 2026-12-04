@@ -51,14 +51,12 @@ void JoinOrDetach(std::thread& t, const char* what) {
   t.detach();
 }
 
-}  // namespace
-
 // Closing a handle that another thread is blocked in a synchronous ReadFile/WriteFile on is the only
 // thing that reliably wakes that thread: CancelIoEx does not cancel non-overlapped I/O, and waiting
 // for the client to go away is not an option when the client is our own settings window, which is
 // sitting there waiting for the answer we are about to send. Returns the handle that was closed, or
 // nullptr when the session had already been torn down.
-static HANDLE ClosePipeIfOwned(std::shared_ptr<Session>& s) {
+HANDLE IpcServer::ClosePipeIfOwned(std::shared_ptr<Session>& s) {
   if (!s) return nullptr;
   HANDLE h = s->pipe.exchange(nullptr);
   if (h) CloseHandle(h);

@@ -55,6 +55,10 @@ class IpcServer {
   void ReaderLoop(int id, std::shared_ptr<Session> session);
   void WriterLoop(int id, std::shared_ptr<Session> session);
   void DropSession(int id);
+  // Close the session pipe if this side still owns it, so that a thread blocked in a synchronous
+  // ReadFile/WriteFile on it wakes up. Returns the handle that was closed, or nullptr when the
+  // session had already been torn down.
+  static HANDLE ClosePipeIfOwned(std::shared_ptr<Session>& s);
 
   mutable std::mutex mu_;
   std::map<int, std::shared_ptr<Session>> sessions_;
