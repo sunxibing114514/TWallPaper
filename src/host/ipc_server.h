@@ -34,8 +34,8 @@ class IpcServer {
 
  private:
   struct Session {
-    // Read as a plain handle everywhere; stored/cleared through the atomic so that Stop() can close
-    // it out from under a thread blocked in ReadFile/WriteFile without racing that read.
+    // Read as a plain handle everywhere; stored/cleared through the atomic so the last thread out can
+    // clear it without racing a read by the other thread.
     std::atomic<HANDLE> pipe{nullptr};
     std::thread reader;
     std::thread writer;
@@ -49,16 +49,18 @@ class IpcServer {
     std::mutex qMu;
     std::deque<std::string> queue;
     std::atomic<bool> dead{false};
+    // Number of I/O threads still using this session (reader + writer). Whichever leaves last closes
+    // the handles: a handle must never be closed while the other thread has an operation pending on
+    // it, because CloseHandle blocks until that operation completes.
+    std::atomic<int> ioUsers{2};
   };
 
   void AcceptLoop();
   void ReaderLoop(int id, std::shared_ptr<Session> session);
   void WriterLoop(int id, std::shared_ptr<Session> session);
   void DropSession(int id);
-  // Close the session pipe if this side still owns it, so that a thread blocked in a synchronous
-  // ReadFile/WriteFile on it wakes up. Returns the handle that was closed, or nullptr when the
-  // session had already been torn down.
-  static HANDLE ClosePipeIfOwned(std::shared_ptr<Session>& s);
+  // Called by each session thread as it exits; the last one closes the session's handles.
+  void ReleaseSessionIo(std::shared_ptr<Session>& s);
 
   mutable std::mutex mu_;
   std::map<int, std::shared_ptr<Session>> sessions_;
