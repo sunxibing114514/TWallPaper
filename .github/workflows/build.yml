@@ -145,12 +145,16 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:TAG
-          Get-ChildItem dist | Select-Object Name, Length
-          # Symbols are build diagnostics only: never ship a .pdb inside the release payload.
-          $payload = Get-ChildItem dist -File | Where-Object { $_.Extension -ne '.pdb' }
+          Get-ChildItem dist -Recurse -File | Select-Object FullName, Length
+          # The artifact now carries the PDBs in their build subdirectories, so pick the binaries out
+          # by extension instead of assuming they sit at the top of dist. Symbols are build
+          # diagnostics only: never ship a .pdb inside the release payload.
+          $payload = @(Get-ChildItem dist -Recurse -File | Where-Object { $_.Extension -eq '.exe' })
+          if ($payload.Count -eq 0) { throw "no .exe found in dist" }
           $zip = "TWallPaper-$tag-win-x64.zip"
           Compress-Archive -Path $payload.FullName -DestinationPath $zip -Force
           Get-Item $zip | Select-Object Name, Length
+          (Get-ChildItem $zip).Length
 
       - name: Publish release
         shell: pwsh
