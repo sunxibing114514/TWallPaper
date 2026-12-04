@@ -9,13 +9,13 @@
 
 #define TW_VERSION_MAJOR 1
 #define TW_VERSION_MINOR 0
-#define TW_VERSION_PATCH 6
+#define TW_VERSION_PATCH 7
 
 // "<major>.<minor>.<patch>"
-#define TW_VERSION "1.0.6"
+#define TW_VERSION "1.0.7"
 // The four-field form the VERSIONINFO resource wants.
-#define TW_VERSION_FILE "1.0.6.0"
+#define TW_VERSION_FILE "1.0.7.0"
 // Wide form for concatenating into a UI string. Unused (and harmless) in the resource compiler.
-#define TW_VERSION_W L"1.0.6"
+#define TW_VERSION_W L"1.0.7"
 
 #endif  // TW_VERSION_H
