@@ -51,6 +51,8 @@ void JoinOrDetach(std::thread& t, const char* what) {
   t.detach();
 }
 
+}  // namespace
+
 // Closing a handle that another thread is blocked in a synchronous ReadFile/WriteFile on is the only
 // thing that reliably wakes that thread: CancelIoEx does not cancel non-overlapped I/O, and waiting
 // for the client to go away is not an option when the client is our own settings window, which is
