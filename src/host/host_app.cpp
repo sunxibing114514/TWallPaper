@@ -139,6 +139,7 @@ int HostApp::Run(HINSTANCE inst) {
     DispatchMessageW(&msg);
   }
   Shutdown();
+  LOGI("run: shutdown complete, leaving wWinMain (remaining member destructors run next)");
   return 0;
 }
 
@@ -319,6 +320,28 @@ void HostApp::Shutdown() {
     LOGW("skipping D3D/Media Foundation teardown: the render thread did not stop");
   }
   mark("done");
+  // Explicit teardown, one log line per object, in the same (reverse declaration) order the compiler
+  // would use anyway. Member destruction is invisible in the log, so a fault inside one of these
+  // destructors - this build was aborting with 0xC0000005 right after "shutdown 12: done", with no
+  // clue which object was being freed - could not be attributed to anything. Resetting the members
+  // here makes the ordering explicit and traceable; the destructor that runs later then sees empty
+  // pointers and does nothing.
+  auto drop = [&step](const char* what, auto& holder) {
+    holder.reset();
+    LOGI("teardown %d: %s released", ++step, what);
+  };
+  watchers_.clear();
+  LOGI("teardown %d: folder watchers released", ++step);
+  drop("importer", importer_);
+  drop("power monitor", power_);
+  drop("engine", engine_);
+  drop("library", library_);
+  tray_.Remove();
+  LOGI("teardown %d: tray gone", ++step);
+  d3d_.Destroy();
+  LOGI("teardown %d: d3d released", ++step);
+  LOGI("teardown %d: config store released", ++step);
+  LOGI("teardown %d: all objects released", ++step);
 }
 
 // A timer cannot report a stuck UI thread — it runs on that thread. This one watches from outside:
