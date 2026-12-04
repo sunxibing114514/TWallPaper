@@ -285,18 +285,25 @@ void IpcServer::DropSession(int id) {
   }
   s->dead = true;
   if (s->stopEvent) SetEvent(s->stopEvent);
-  // Called from one of the two session threads, so the other one is interrupted and joined here; this
+  // Called from one of the two session threads, so the peer is interrupted and joined here; this
   // thread must never join itself. Handles are closed by ReleaseSessionIo, from whichever thread
   // leaves last.
   const auto self = std::this_thread::get_id();
-  std::thread* other = (s->reader.joinable() && s->reader.get_id() == self) ? &s->writer : &s->reader;
-  if (other->joinable()) {
-    if (other->get_id() == self) {
-      other->detach();
-    } else {
-      StopThread(*other, "ipc session peer thread");
-    }
+  std::thread* mine = nullptr;
+  std::thread* peer = &s->reader;
+  if (s->reader.joinable() && s->reader.get_id() == self) {
+    mine = &s->reader;
+    peer = &s->writer;
+  } else if (s->writer.joinable() && s->writer.get_id() == self) {
+    mine = &s->writer;
+    peer = &s->reader;
   }
+  if (peer->joinable()) StopThread(*peer, "ipc session peer thread");
+  // The calling thread cannot join itself. Detaching it is not a nicety: this Session object is
+  // destroyed as soon as the last thread releases its shared_ptr, and ~std::thread on a joinable
+  // thread calls std::terminate - which aborted the Host on every normal session drop (0xC0000409,
+  // FAST_FAIL_FATAL_APP_EXIT) until this detach was added back.
+  if (mine) mine->detach();
   if (onConnect_) onConnect_(id, false);
   LOGI("ipc session %d closed", id);
 }
