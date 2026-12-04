@@ -20,6 +20,12 @@ add_compile_definitions(
 )
 add_compile_options(/W4 /permissive- /utf-8 /EHsc /Zc:__cplusplus /MP)
 add_compile_options($<$<CONFIG:Release>:/O2> $<$<CONFIG:Debug>:/Od>)
+# A Release build emits no PDB by default, which makes a faulting offset in the log an unattributable
+# number (see the exit-time abort fixed in 1.0.7: 0xC0000409 with no way to tell which object's
+# destructor did it). /Zi + /DEBUG costs the build nothing at run time and ships nothing: the release
+# job filters *.pdb out of the zip.
+add_compile_options($<$<CONFIG:Release>:/Zi>)
+add_link_options($<$<CONFIG:Release>:/DEBUG>)
 
 add_library(tw_common STATIC
   src/common/util.cpp

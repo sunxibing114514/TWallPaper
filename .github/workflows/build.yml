@@ -146,8 +146,10 @@ jobs:
         run: |
           $tag = $env:TAG
           Get-ChildItem dist | Select-Object Name, Length
+          # Symbols are build diagnostics only: never ship a .pdb inside the release payload.
+          $payload = Get-ChildItem dist -File | Where-Object { $_.Extension -ne '.pdb' }
           $zip = "TWallPaper-$tag-win-x64.zip"
-          Compress-Archive -Path (Join-Path "dist" "*") -DestinationPath $zip -Force
+          Compress-Archive -Path $payload.FullName -DestinationPath $zip -Force
           Get-Item $zip | Select-Object Name, Length
 
       - name: Publish release
