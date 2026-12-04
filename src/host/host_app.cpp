@@ -226,8 +226,8 @@ bool HostApp::Init() {
       [this](int sid, bool connected) {
         PostPack(hwnd_, [this, sid, connected] {
           if (connected) {
-            ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
-            ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
+            if (ipc_) ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
+            if (ipc_) ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
             if (!perfTimer_) perfTimer_ = SetTimer(hwnd_, kPerfTimerId, 1000, nullptr);
           } else {
             LOGI("settings session %d gone", sid);
@@ -888,7 +888,7 @@ void HostApp::FlushSnapshot() {
   if (!snapshotDirty_) return;
   snapshotDirty_ = false;
   if (!ipc_ || ipc_->sessionCount() == 0) return;
-  ipc_->Broadcast(IpcMake("snapshot", BuildSnapshot()));
+  if (ipc_) ipc_->Broadcast(IpcMake("snapshot", BuildSnapshot()));
 }
 
 // One thumbnail is written per file while a folder is scanned for the first time. Sending an event per
@@ -905,7 +905,7 @@ void HostApp::BroadcastEvent(const char* kind, const Json& data) {
   Json p = Json::MakeObject();
   p.Set("kind", kind);
   p.Set("data", data);
-  ipc_->Broadcast(IpcMake("event", p));
+  if (ipc_) ipc_->Broadcast(IpcMake("event", p));
 }
 
 void HostApp::SaveConfig() {
@@ -962,13 +962,13 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
     std::string path = args["path"].AsString();
     if (path.empty() || !DirExists(Utf8ToWide(path))) {
       BroadcastEvent("error", Json("文件夹不存在或不可访问"));
-      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      if (ipc_) ipc_->Send(sid, IpcMake("ack", Json(false)));
       return;
     }
     std::string perr;
     if (!cfg_.AddFolder(path, &perr)) {
       BroadcastEvent("error", Json(perr));
-      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      if (ipc_) ipc_->Send(sid, IpcMake("ack", Json(false)));
       return;
     }
     SaveConfig();
@@ -980,7 +980,7 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
     // with it, so the rescan that follows also clears them from the playlist.
     const std::string fid = args["folderId"].AsString();
     if (fid.empty()) {
-      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      if (ipc_) ipc_->Send(sid, IpcMake("ack", Json(false)));
       return;
     }
     cfg_.RemoveFolder(fid);
@@ -1005,7 +1005,7 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
     // the check a typo (or a hostile pipe client) would park a folder reference at an arbitrary
     // path, which the next rescan then walks and reports as missing on every snapshot.
     if (fid.empty() || path.empty() || !DirExists(Utf8ToWide(path))) {
-      ipc_->Send(sid, IpcMake("ack", Json(false)));
+      if (ipc_) ipc_->Send(sid, IpcMake("ack", Json(false)));
       return;
     }
     std::pair<std::string, std::string> reloc{fid, path};
@@ -1070,12 +1070,17 @@ void HostApp::HandleCommand(int sid, const std::string& name, const Json& args) 
     UpdateTrayState();
     BroadcastSnapshot();
   } else if (name == "quit_host") {
+    // DestroyWindow runs the WM_DESTROY handler, which shuts the whole app down - including
+    // ipc_.release() - before it returns. Anything that touches ipc_ after this line is a null
+    // dereference: that was the access violation (IpcServer::Send called from here, 0xC0000005) that
+    // every exit produced. There is no client left to answer either, the pipe is gone.
     DestroyWindow(hwnd_);
+    return;
   } else {
-    ipc_->Send(sid, IpcMake("ack", Json(false)));
+    if (ipc_) ipc_->Send(sid, IpcMake("ack", Json(false)));
     return;
   }
-  ipc_->Send(sid, IpcMake("ack", Json(true)));
+  if (ipc_) ipc_->Send(sid, IpcMake("ack", Json(true)));
 }
 
 void HostApp::ImportFiles(const std::string& folderId, const std::vector<std::string>& utf8Files,
@@ -1135,12 +1140,12 @@ void HostApp::ImportFiles(const std::string& folderId, const std::vector<std::st
 void HostApp::HandleIpc(int sid, const Json& msg) {
   const std::string type = msg["type"].AsString();
   if (type == "hello") {
-    ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
-    ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
+    if (ipc_) ipc_->Send(sid, IpcMake("welcome", BuildWelcome()));
+    if (ipc_) ipc_->Send(sid, IpcMake("snapshot", BuildSnapshot()));
     return;
   }
   if (type == "ping") {
-    ipc_->Send(sid, IpcMake("pong", Json::MakeObject()));
+    if (ipc_) ipc_->Send(sid, IpcMake("pong", Json::MakeObject()));
     return;
   }
   if (type == "patch_config") {
@@ -1150,7 +1155,7 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
       Json p = Json::MakeObject();
       p.Set("ok", false);
       p.Set("error", err);
-      ipc_->Send(sid, IpcMake("ack", p));
+      if (ipc_) ipc_->Send(sid, IpcMake("ack", p));
       return;
     }
     const Config snap = cfg_.GetSnapshot();
@@ -1203,9 +1208,9 @@ void HostApp::HandleIpc(int sid, const Json& msg) {
     } else if (ipc_ && ipc_->sessionCount() > 1) {
       // Skip the sender: it applied the patch locally already, and re-parsing the whole config on
       // every mouse move is what made dragging a slider feel heavy.
-      ipc_->BroadcastExcept(sid, IpcMake("config", snap.ToJson()));
+      if (ipc_) ipc_->BroadcastExcept(sid, IpcMake("config", snap.ToJson()));
     }
-    ipc_->Send(sid, IpcMake("ack", Json(true)));
+    if (ipc_) ipc_->Send(sid, IpcMake("ack", Json(true)));
     return;
   }
   if (type == "command") {
@@ -1278,7 +1283,7 @@ LRESULT HostApp::Handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == kPerfTimerId) {
         // Light 1 Hz telemetry for the performance page; stops as soon as the UI disconnects.
         if (ipc_ && ipc_->sessionCount() > 0) {
-          ipc_->Broadcast(IpcMake("perf", BuildPerf()));
+          if (ipc_) ipc_->Broadcast(IpcMake("perf", BuildPerf()));
         } else if (perfTimer_) {
           KillTimer(h, (UINT_PTR)kPerfTimerId);
           perfTimer_ = 0;
