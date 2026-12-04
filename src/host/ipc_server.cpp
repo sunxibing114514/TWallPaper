@@ -53,16 +53,16 @@ void JoinOrDetach(std::thread& t, const char* what) {
 
 }  // namespace
 
-struct Instance {
-  HANDLE pipe = nullptr;
-  std::atomic<bool> owner{true};  // true while the accept thread is still responsible for the handle
-};
-
-// Claim responsibility for closing the instance handle. Returns true when the caller is now the owner
-// and must CloseHandle(inst->pipe). Only one side can win the exchange, which is what keeps a
-// listen instance from being closed twice — or not at all — when Stop() races a connect.
-static bool ClaimInstance(std::shared_ptr<Instance>& inst) {
-  return inst && inst->owner.exchange(false);
+// Closing a handle that another thread is blocked in a synchronous ReadFile/WriteFile on is the only
+// thing that reliably wakes that thread: CancelIoEx does not cancel non-overlapped I/O, and waiting
+// for the client to go away is not an option when the client is our own settings window, which is
+// sitting there waiting for the answer we are about to send. Returns the handle that was closed, or
+// nullptr when the session had already been torn down.
+static HANDLE ClosePipeIfOwned(std::shared_ptr<Session>& s) {
+  if (!s) return nullptr;
+  HANDLE h = s->pipe.exchange(nullptr);
+  if (h) CloseHandle(h);
+  return h;
 }
 
 bool IpcServer::Start(MessageHandler onMessage, ConnectHandler onConnect) {
@@ -80,28 +80,12 @@ void IpcServer::Stop() {
   // trace is what located the hang inside this function in the first place.
   LOGI("ipc stop: begin");
   running_ = false;
-  // Deliberately NOT DisconnectNamedPipe() here: with the accept thread parked in ConnectNamedPipe and
-  // no client coming, DisconnectNamedPipe waits for that pending connect to complete, which never
-  // happens, and it was called while holding mu_, so the accept thread could not even reach its own
-  // "running_ is false" check. That was the reason 退出 hung on every build through 1.0.5.
-  // Instead, take the parked instance and close it. Closing a pipe aborts its pending ConnectNamedPipe
-  // deterministically, so the accept thread wakes, sees running_ == false and returns. No thread is
-  // ever detached and nothing is closed twice: Instance::owner is the single arbiter.
-  {
-    std::shared_ptr<Instance> inst;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      inst = listening_;
-      listening_.reset();
-    }
-    if (inst) {
-      if (ClaimInstance(inst)) {
-        CloseHandle(inst->pipe);  // Stop() took it: the pending connect is aborted, nothing to accept
-        inst->pipe = nullptr;
-      }
-    }
-  }
-  LOGI("ipc stop: parked instance closed");
+  // The accept thread owns every listen instance it creates: it blocks in ConnectNamedPipe on one and
+  // closes it. Stop() must not close or disconnect that handle. Closing a pipe instance that has a
+  // pending blocking ConnectNamedPipe deadlocks inside CloseHandle (measured: the log stops at
+  // "ipc stop: begin" and the process is still alive half a minute later), and DisconnectNamedPipe()
+  // blocks the same way. The only thing that works is interrupting the wait and letting the thread
+  // close its own handle.
   if (accept_.joinable()) {
     for (int i = 0; i < 100; ++i) {
       CancelSynchronousIo(accept_.native_handle());
@@ -124,13 +108,12 @@ void IpcServer::Stop() {
          (int)s.writer.joinable());
     s.dead = true;
     if (s.stopEvent) SetEvent(s.stopEvent);
-    if (s.pipe) CancelIoEx(s.pipe, nullptr);
+    // Close the pipe first: a thread blocked in a synchronous ReadFile/WriteFile on it only wakes when
+    // the handle goes away, and CancelIoEx cannot cancel non-overlapped I/O. The reader then unwinds
+    // through DropSession(), which finds pipe already null and closes nothing twice.
+    ClosePipeIfOwned(kv.second);
     JoinOrDetach(s.reader, "ipc reader");
     JoinOrDetach(s.writer, "ipc writer");
-    if (s.pipe) {
-      CloseHandle(s.pipe);
-      s.pipe = nullptr;
-    }
     if (s.writeEvent) {
       CloseHandle(s.writeEvent);
       s.writeEvent = nullptr;
@@ -179,25 +162,12 @@ void IpcServer::AcceptLoop() {
       Sleep(500);  // only on hard failure; not a polling loop for state
       continue;
     }
-    auto inst = std::make_shared<Instance>();
-    inst->pipe = pipe;
-    // Publish the instance so Stop() can abort this pending connect by claiming the handle. The
-    // instance is published with owner=true, i.e. "the accept thread will close it"; whoever flips
-    // that flag first closes it, so exactly one CloseHandle happens per instance.
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      if (!running_) {
-        inst->owner = false;
-        CloseHandle(pipe);
-        break;
-      }
-      listening_ = inst;
-    }
+    // This instance belongs to this thread from CreateNamedPipeW to its CloseHandle; Stop() never
+    // touches it (see Stop()). The session is registered before its threads start, and running_ is
+    // re-checked under the lock so that a Stop() which swapped the session map in between cannot
+    // leave a session behind that nobody will ever tear down.
     BOOL ok = ConnectNamedPipe(pipe, nullptr);
     DWORD err = ok ? 0 : GetLastError();
-    // Losing the claim means Stop() closed the handle while we were parked in ConnectNamedPipe: the
-    // wait was aborted, so there is nothing to accept.
-    if (!ClaimInstance(inst)) break;
     if (!running_) {
       CloseHandle(pipe);
       break;
@@ -206,9 +176,6 @@ void IpcServer::AcceptLoop() {
       CloseHandle(pipe);
       continue;
     }
-    // A client is attached. Hand the instance over to the session — DropSession closes it — and clear
-    // the published slot in the same critical section, so Stop() can never see an instance that now
-    // belongs to a live session and close it out from under the reader/writer threads.
     auto session = std::make_shared<Session>();
     session->pipe = pipe;
     session->writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -217,7 +184,10 @@ void IpcServer::AcceptLoop() {
     int id = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
-      if (listening_ == inst) listening_.reset();
+      if (!running_) {
+        CloseHandle(pipe);
+        break;
+      }
       id = nextId_++;
       sessions_[id] = session;
     }
@@ -260,7 +230,10 @@ void IpcServer::WriterLoop(int id, std::shared_ptr<Session> session) {
     if (!IpcWriteFrame(session->pipe, frame)) {
       LOGW("ipc session %d: write failed, dropping", id);
       session->dead = true;
-      if (session->pipe) CancelIoEx(session->pipe, nullptr);  // wake the reader so it cleans up
+      // Close the pipe to wake the reader: it is blocked in ReadFile on this same handle, and
+      // CancelIoEx cannot cancel non-overlapped I/O, so it would have waited for the client forever.
+      HANDLE h = session->pipe.exchange(nullptr);
+      if (h) CloseHandle(h);
       return;
     }
   }
@@ -299,31 +272,14 @@ void IpcServer::DropSession(int id) {
     s = it->second;
     sessions_.erase(it);
   }
-  s->dead = true;
+s->dead = true;
   if (s->stopEvent) SetEvent(s->stopEvent);
-  if (s->pipe) CancelIoEx(s->pipe, nullptr);
-
-  const bool inReader = s->reader.joinable() && s->reader.get_id() == std::this_thread::get_id();
-  if (s->reader.joinable()) {
-    if (inReader)
-      s->reader.detach();
-    else
-      s->reader.join();
-  }
-  if (s->writer.joinable()) {
-    if (s->writer.get_id() == std::this_thread::get_id())
-      s->writer.detach();
-    else
-      s->writer.join();
-  }
-  // Both threads are joined at this point, so nothing else can be using the handles. They are closed
-  // under qMu because Send() signals writeEvent while holding that same lock.
+  // Take the pipe before joining: a reader or writer blocked in a synchronous ReadFile/WriteFile on it
+  // only wakes when the handle is closed, and CancelIoEx cannot cancel non-overlapped I/O. If Stop()
+  // already took it, the interrupted threads are joined here instead.
+  const bool pipeTakenByStop = !ClosePipeIfOwned(s);
   {
     std::lock_guard<std::mutex> lk(s->qMu);
-    if (s->pipe) {
-      CloseHandle(s->pipe);
-      s->pipe = nullptr;
-    }
     if (s->writeEvent) {
       CloseHandle(s->writeEvent);
       s->writeEvent = nullptr;
@@ -337,8 +293,21 @@ void IpcServer::DropSession(int id) {
       s->startEvent = nullptr;
     }
   }
-  if (onConnect_) onConnect_(id, false);
-  LOGI("ipc session %d closed", id);
+  const bool inReader = s->reader.joinable() && s->reader.get_id() == std::this_thread::get_id();
+  if (s->reader.joinable()) {
+    if (inReader)
+      s->reader.detach();
+    else
+      s->reader.join();
+  }
+  if (s->writer.joinable()) {
+    if (s->writer.get_id() == std::this_thread::get_id())
+      s->writer.detach();
+    else
+      s->writer.join();
+  }
+  if (!pipeTakenByStop) LOGI("ipc session %d closed", id);
+  else LOGI("ipc session %d closed by Stop", id);
 }
 
 void IpcServer::Send(int sessionId, const std::string& frame) {

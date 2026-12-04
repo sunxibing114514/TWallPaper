@@ -14,12 +14,6 @@
 
 namespace tw {
 
-// One listen instance in flight: the accept thread blocks in ConnectNamedPipe on it, and Stop() has
-// to be able to abort that from the outside. Closing the handle is what aborts it, so ownership of the
-// handle has to be explicit (see Instance::owner in ipc_server.cpp). Declared here because the server
-// holds one as a member; defined in the .cpp.
-struct Instance;
-
 // Duplex named-pipe server (Host side). Frames: 4-byte LE length + UTF-8 JSON.
 // Every session has its own writer thread: Broadcast() only enqueues, so a stalled or hung settings
 // process can never block the Host's UI thread (which would freeze wallpaper rotation and the tray).
@@ -40,7 +34,9 @@ class IpcServer {
 
  private:
   struct Session {
-    HANDLE pipe = nullptr;
+    // Read as a plain handle everywhere; stored/cleared through the atomic so that Stop() can close
+    // it out from under a thread blocked in ReadFile/WriteFile without racing that read.
+    std::atomic<HANDLE> pipe{nullptr};
     std::thread reader;
     std::thread writer;
     HANDLE writeEvent = nullptr;
@@ -63,10 +59,11 @@ class IpcServer {
   mutable std::mutex mu_;
   std::map<int, std::shared_ptr<Session>> sessions_;
   int nextId_ = 1;
-  // The listen instance currently parked in ConnectNamedPipe, so that Stop() can abort it by closing
-  // the handle. No longer a plain HANDLE: it existed only so Stop() could reach the handle, and that
-  // is what made the hang possible.
-  std::shared_ptr<Instance> listening_;
+  // No handle to the instance currently parked in ConnectNamedPipe is kept here on purpose. Stop()
+  // must not close or disconnect it: closing a pipe instance that has a pending blocking
+  // ConnectNamedPipe deadlocks inside CloseHandle, and DisconnectNamedPipe does the same, so a
+  // shutdown would never finish. The accept thread creates, blocks in and closes every listen
+  // instance itself; Stop() only interrupts the wait (CancelSynchronousIo) and then joins.
   std::thread accept_;
   MessageHandler onMessage_;
   ConnectHandler onConnect_;

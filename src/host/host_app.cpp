@@ -293,6 +293,10 @@ void HostApp::Shutdown() {
   if (power_) power_->Stop();
   mark("power monitor stopped");
   if (ipc_) ipc_->Stop();
+  // Deliberately not reset(): Stop() can leave one worker detached when it will not come back inside
+  // the bound, and that thread keeps touching this object. The process is on its way out and the OS
+  // reclaims the memory, so leaking the server is strictly safer than freeing it under a thread.
+  ipc_.release();
   mark("ipc server stopped");
   const bool engineStopped = engine_ ? engine_->Stop() : true;
   mark(engineStopped ? "engine stopped" : "engine abandoned (render thread wedged)");
