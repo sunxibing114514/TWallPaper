@@ -177,7 +177,12 @@ void IpcServer::AcceptLoop() {
     session->pipe = pipe;
     session->writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     session->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    session->startEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    // Manual reset, not auto reset: BOTH session threads wait on this one event to learn that their
+    // std::thread members are in place, and an auto-reset event would release exactly one of them and
+    // leave the other blocked for the life of the session. (That is not hypothetical: with an
+    // auto-reset event the reader never started, so the settings process could connect and receive the
+    // welcome but every command it sent - including 退出 - was silently ignored.)
+    session->startEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     int id = 0;
     {
       std::lock_guard<std::mutex> lk(mu_);
