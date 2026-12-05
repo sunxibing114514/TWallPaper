@@ -198,15 +198,14 @@ std::string ResolveTextureDepth(const std::function<bool(const std::string&, std
     }
   }
   const Json& tex = j["textures"];
-  if (tex.IsArray() && tex.Size() >= 1) {
-    const Json& t0 = tex[0];
-    if (t0.IsString()) {
-      std::string s = Normalize(t0.AsString());
-      if (!s.empty()) return s;
-    }
-    if (t0.IsObject()) {
-      std::string s = Normalize(t0["name"].AsString());
-      if (!s.empty()) return s;
+  if (tex.IsArray()) {
+    for (const Json& t : Arr(tex)) {
+      std::string s;
+      if (t.IsString()) s = Normalize(t.AsString());
+      else if (t.IsObject()) s = Normalize(t["name"].AsString());
+      if (s.empty()) continue;
+      if (s.rfind("_rt_", 0) == 0 || s.rfind("_alias_", 0) == 0) continue;
+      return s;
     }
   }
   return Normalize(path);

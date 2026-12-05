@@ -408,7 +408,7 @@ bool HostApp::MountDesktop() {
     if (library_ && library_->Find(currentId_, &it)) {
       std::wstring thumb = library_->ThumbPathFor(it);
       std::string serr;
-      if (FileExists(it.path) && !it.isVideo) {
+      if (!it.isScene && !it.isVideo && FileExists(it.path)) {
         ok = mounter_.ApplyStaticFallback(it.path, &serr);
       } else if (FileExists(thumb)) {
         ok = mounter_.ApplyStaticFallback(thumb, &serr);

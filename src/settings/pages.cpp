@@ -152,7 +152,7 @@ float LibraryPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, f
   p.y += 54;
 
   if (st.cfg.folders.empty()) {
-    p.note(L"还没有媒体文件夹。点击「添加文件夹」选择本地图片/视频目录。");
+    p.note(L"还没有媒体文件夹。点击「添加文件夹」选择本地图片/视频/场景壁纸目录。");
     return p.y - y;
   }
 
@@ -322,7 +322,7 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
     // 图片或视频" made a perfectly normal scan look like the add had failed.
     const bool scanning = st.scanningFolderId == fc.id && GetTickCount64() < st.scanningUntil;
     ui.text({x, cy, x + w, cy + 40},
-            scanning ? L"正在扫描该文件夹，媒体稍后出现…" : L"该文件夹内没有可用的图片或视频。", 13,
+            scanning ? L"正在扫描该文件夹，媒体稍后出现…" : L"该文件夹内没有可用的图片、视频或场景壁纸。", 13,
             pal.onSurfaceVariant);
     cy += 44;
   } else if (col != 0) {
@@ -508,6 +508,7 @@ float PlaybackPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, 
   std::string mode = perf["decodeMode"].AsString("none");
   std::wstring badge = mode == "hardware" ? L"当前解码：硬件解码（GPU）"
                         : mode == "software" ? L"当前解码：软件解码（CPU）"
+                        : mode == "scene"    ? L"当前解码：场景渲染（GPU）"
                                              : L"当前解码：未播放";
   p.note(badge, mode == "software");
   const Json& caps = st.welcome["caps"];

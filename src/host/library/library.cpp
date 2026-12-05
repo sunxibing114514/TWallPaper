@@ -43,7 +43,13 @@ bool IsSceneWallpaperDir(const std::wstring& dir) {
   buf.resize(rd);
   Json j;
   if (!Json::Parse(buf, j)) return false;
-  return j["type"].AsString() == "scene";
+  if (j["type"].AsString() != "scene") return false;
+  if (FileExists(dir + L"\\scene.json")) return true;
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW((dir + L"\\*.pkg").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  FindClose(h);
+  return true;
 }
 
 // Case-insensitive key for MediaItem paths: NTFS is case-insensitive, so "C:\Pics\A.JPG" and
@@ -431,7 +437,7 @@ void Library::OnFileChanged(const std::string& folderId, const std::vector<std::
   for (const auto& p : paths) {
     Entry e;
     e.path = p;
-    e.exists = FileExists(p);
+    e.exists = FileExists(p) || DirExists(p);
     if (e.exists) e.size = FileSizeOf(p);
     entries.push_back(std::move(e));
   }
@@ -470,7 +476,18 @@ void Library::OnFileChanged(const std::string& folderId, const std::vector<std::
     }
     std::wstring ext = ExtOf(e.path);
     const bool img = IsImageExt(ext), vid = IsVideoExt(ext);
-    if (!img && !vid) continue;
+    if (!img && !vid) {
+      if (!DirExists(e.path) || !IsSceneWallpaperDir(e.path)) continue;
+      MediaItem ni;
+      ni.folderId = folderId;
+      ni.path = e.path;
+      ni.name = FileNameOf(e.path);
+      ni.isScene = true;
+      ni.id = MakeItemId(folderId, std::string("scene:") + Narrow(ni.name));
+      if (useMap) byPath.emplace(ni.path, items_.size());
+      items_.push_back(std::move(ni));
+      continue;
+    }
     if (!e.exists) continue;
     MediaItem ni;
     ni.folderId = folderId;

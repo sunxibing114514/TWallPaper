@@ -1,6 +1,7 @@
 #include "engine.h"
 
 #include <mferror.h>
+#include <objbase.h>
 #include <psapi.h>
 
 #include <algorithm>
@@ -265,11 +266,17 @@ bool Engine::LoadItem(const MediaItem& item, bool fade) {
     if (!s->Open(*deps_.d3d, item.path, &serr)) {
       LOGE("scene open failed: %s (%s)", Narrow(item.name).c_str(), serr.c_str());
       SetError(serr.empty() ? "场景壁纸加载失败" : serr);
+      hasItem_ = false;
+      isScene_ = false;
+      decodeMode_ = "none";
       return false;
     }
     scene_ = std::move(s);
     sceneLastMs_ = GetTickCount64();
     decodeMode_ = "scene";
+    hwMode_ = false;
+    fadeMs_ = 0;
+    ReleasePrevLocked();
   } else if (item.isVideo) {
     auto p = std::make_unique<VideoPlayer>();
     std::string err;
@@ -500,12 +507,10 @@ void Engine::TickSceneLocked() {
     return;
   }
   ++presentedFrames_;
-  const int fpsCap = fpsCap_;
-  if (fpsCap > 0) {
-    const ULONGLONG frameMs = 1000 / (ULONGLONG)fpsCap;
-    const ULONGLONG elapsed = GetTickCount64() - now;
-    if (elapsed < frameMs) WaitForSingleObject(wake_, (DWORD)(frameMs - elapsed));
-  }
+  const int fpsCap = fpsCap_ > 0 ? fpsCap_ : 60;
+  const ULONGLONG frameMs = 1000 / (ULONGLONG)fpsCap;
+  const ULONGLONG elapsed = GetTickCount64() - now;
+  if (elapsed < frameMs) WaitForSingleObject(wake_, (DWORD)(frameMs - elapsed));
 }
 
 void Engine::SetLowPower(bool on) {
@@ -516,6 +521,7 @@ bool Engine::TakeDeviceLost() { return deviceLost_.exchange(false); }
 
 void Engine::ThreadMain() {
   SetThreadDescription(GetCurrentThread(), L"TWallPaper.Render");
+  const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   for (;;) {
     if (!running_) break;
     if (cfgDirty_.exchange(false)) {
@@ -640,6 +646,7 @@ void Engine::ThreadMain() {
     }
     WaitForSingleObject(wake_, kFrameWaitIdleMs);
   }
+  if (SUCCEEDED(comHr)) CoUninitialize();
 }
 
 Engine::Status Engine::GetStatus() const {
