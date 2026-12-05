@@ -1,6 +1,8 @@
 #include "json.h"
 
+#include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -271,9 +273,17 @@ Json Json::MakeArray() {
 
 bool Json::AsBool(bool def) const { return type_ == Type::Bool ? b_ : def; }
 double Json::AsDouble(double def) const { return type_ == Type::Number ? n_ : def; }
-int Json::AsInt(int def) const { return type_ == Type::Number ? (int)n_ : def; }
+int Json::AsInt(int def) const {
+  if (type_ != Type::Number) return def;
+  if (n_ >= 2147483648.0) return INT_MAX;
+  if (n_ < -2147483648.0) return INT_MIN;
+  return (int)n_;
+}
 int64_t Json::AsInt64(int64_t def) const {
-  return type_ == Type::Number ? (int64_t)n_ : def;
+  if (type_ != Type::Number) return def;
+  if (n_ >= 9223372036854775808.0) return INT64_MAX;
+  if (n_ < -9223372036854775808.0) return INT64_MIN;
+  return (int64_t)n_;
 }
 std::string Json::AsString(const std::string& def) const {
   return type_ == Type::String ? s_ : def;

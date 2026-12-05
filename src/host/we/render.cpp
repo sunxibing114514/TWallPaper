@@ -83,11 +83,11 @@ Texture2DRes* ScenePlayer::Texture(const std::string& relPath) {
   if (relPath.empty()) return nullptr;
   auto it = textures_.find(relPath);
   if (it != textures_.end()) return it->second.valid() ? &it->second : nullptr;
+  if (textures_.size() >= 2048) return nullptr;
+  std::string safe;
+  if (!SafeRelPath(relPath, safe)) return nullptr;
   std::wstring root = Utf8ToWide(assetRoot_);
-  std::string norm = relPath;
-  for (auto& c : norm)
-    if (c == '\\') c = '/';
-  while (!norm.empty() && norm.front() == '/') norm.erase(norm.begin());
+  std::string norm = safe;
   std::vector<std::string> forms = {norm, "materials/" + norm, norm + ".tex", "materials/" + norm + ".tex"};
   std::vector<std::wstring> candidates;
   for (auto& f : forms) {
@@ -294,8 +294,9 @@ void ScenePlayer::DrawParticles(const ParticleObject& obj, ParticleState& st, fl
   Texture2DRes* tex = Texture(obj.texturePath);
   ID3D11ShaderResourceView* srv = tex ? tex->srv.get() : white_.srv.get();
   if (!srv) return;
+  const float designH = scene_.designSize.y > 1.0f ? scene_.designSize.y : 1080.0f;
   const float objX = obj.origin.x * scaleX;
-  const float objY = obj.origin.y * scaleY;
+  const float objY = (designH - obj.origin.y) * scaleY;
   for (size_t ei = 0; ei < st.emitters.size(); ++ei) {
     for (const auto& p : st.emitters[ei].particles) {
       const float t = p.maxLife > 0.0f ? std::clamp(1.0f - p.life / p.maxLife, 0.0f, 1.0f) : 0.0f;
@@ -303,7 +304,7 @@ void ScenePlayer::DrawParticles(const ParticleObject& obj, ParticleState& st, fl
       if (sz <= 0.0f) continue;
       SpriteParams sp;
       sp.x = objX + p.x * scaleX;
-      sp.y = objY + p.y * scaleY;
+      sp.y = objY - p.y * scaleY;
       sp.scaleX = scaleX;
       sp.scaleY = scaleY;
       sp.rotation = p.rot;
@@ -338,14 +339,25 @@ void ScenePlayer::DrawWindow(ID3D11RenderTargetView* rtv, UINT outW, UINT outH) 
     const SceneObject& obj = scene_.objects[i];
     if (obj.type == SceneObjectType::Image) {
       const ImageObject& im = obj.image;
-      if (!im.visible || im.fullscreen) continue;
+      if (!im.visible) continue;
       Texture2DRes* tex = Texture(im.texturePath);
       if (!tex) continue;
       SpriteParams sp;
-      sp.x = im.origin.x * sx;
-      sp.y = im.origin.y * sy;
-      sp.scaleX = im.scale.x * sx;
-      sp.scaleY = im.scale.y * sy;
+      float w = im.size.x > 0.0f ? im.size.x : (float)tex->width;
+      float h = im.size.y > 0.0f ? im.size.y : (float)tex->height;
+      if (im.fullscreen) {
+        sp.x = (float)outW * 0.5f;
+        sp.y = (float)outH * 0.5f;
+        sp.scaleX = (float)outW / (float)tex->width;
+        sp.scaleY = (float)outH / (float)tex->height;
+        w = (float)tex->width;
+        h = (float)tex->height;
+      } else {
+        sp.x = im.origin.x * sx;
+        sp.y = (scene_.designSize.y - im.origin.y) * sy;
+        sp.scaleX = im.scale.x * sx;
+        sp.scaleY = im.scale.y * sy;
+      }
       sp.rotation = im.angles.z;
       sp.alpha = im.alpha;
       sp.tintR = im.tint.r;
@@ -355,8 +367,6 @@ void ScenePlayer::DrawWindow(ID3D11RenderTargetView* rtv, UINT outW, UINT outH) 
       sp.uvMaxX = tex->uvMaxX;
       sp.uvMaxY = tex->uvMaxY;
       sp.additive = im.blend == BlendMode::Additive;
-      float w = im.size.x > 0.0f ? im.size.x : (float)tex->width;
-      float h = im.size.y > 0.0f ? im.size.y : (float)tex->height;
       batch_->Draw(tex->srv.get(), w, h, sp);
     } else if (obj.type == SceneObjectType::Particle) {
       const ParticleObject& po = obj.particle;

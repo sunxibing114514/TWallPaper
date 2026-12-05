@@ -63,14 +63,6 @@ bool ReadAllBytes(const std::wstring& path, std::string& out) {
   return rd == (size_t)n;
 }
 
-std::string NormalizeRel(const std::string& p) {
-  std::string s = p;
-  for (auto& c : s)
-    if (c == '\\') c = '/';
-  while (!s.empty() && s.front() == '/') s.erase(s.begin());
-  return s;
-}
-
 bool WriteFileBytes(const std::wstring& path, const std::string& bytes) {
   FILE* f = nullptr;
   if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
@@ -80,12 +72,13 @@ bool WriteFileBytes(const std::wstring& path, const std::string& bytes) {
 }
 
 std::wstring MakeDirsFor(const std::wstring& root, const std::string& rel) {
+  std::string safe;
+  if (!SafeRelPath(rel, safe)) return std::wstring();
   std::wstring full = root;
   size_t start = 0;
-  std::string r = NormalizeRel(rel);
   while (true) {
-    size_t slash = r.find('/', start);
-    std::wstring part = Utf8ToWide(r.substr(start, slash == std::string::npos ? std::string::npos : slash - start));
+    size_t slash = safe.find('/', start);
+    std::wstring part = Utf8ToWide(safe.substr(start, slash == std::string::npos ? std::string::npos : slash - start));
     if (!part.empty()) full = full + L"\\" + part;
     if (slash == std::string::npos) break;
     EnsureDir(full);
@@ -107,7 +100,9 @@ bool ParsePkg(const std::string& bytes, std::vector<PkgEntry>& entries, size_t& 
     if (!r.str(e.path)) return false;
     if (!r.u32(e.offset) || !r.u32(e.length)) return false;
     if (e.offset < 0 || e.length < 0) return false;
-    e.path = NormalizeRel(e.path);
+    std::string safe;
+    if (!SafeRelPath(e.path, safe)) continue;
+    e.path = safe;
     entries.push_back(std::move(e));
   }
   dataStart = r.pos();
@@ -122,9 +117,33 @@ bool ReadEntry(const std::string& bytes, size_t dataStart, const PkgEntry& e, st
 
 }  // namespace
 
+bool SafeRelPath(const std::string& in, std::string& out) {
+  std::string s = in;
+  for (auto& c : s)
+    if (c == '\\') c = '/';
+  std::string result;
+  size_t start = 0;
+  while (start <= s.size()) {
+    size_t slash = s.find('/', start);
+    std::string comp = s.substr(start, slash == std::string::npos ? std::string::npos : slash - start);
+    if (!comp.empty() && comp != ".") {
+      if (comp == "..") return false;
+      if (comp.find(':') != std::string::npos) return false;
+      for (char ch : comp)
+        if ((unsigned char)ch < 32) return false;
+      if (!result.empty()) result += '/';
+      result += comp;
+    }
+    if (slash == std::string::npos) break;
+    start = slash + 1;
+  }
+  out = result;
+  return !out.empty();
+}
+
 bool ReadAssetFile(const std::string& assetRoot, const std::string& relPath, std::string& out) {
-  std::string rel = NormalizeRel(relPath);
-  if (rel.empty()) return false;
+  std::string rel;
+  if (!SafeRelPath(relPath, rel)) return false;
   const char* prefixes[2] = {"", "assets/"};
   for (const char* prefix : prefixes) {
     std::wstring p = Utf8ToWide(assetRoot) + L"\\" + Utf8ToWide(prefix + rel);
@@ -210,11 +229,19 @@ SceneSource OpenSceneWallpaper(const std::wstring& folder) {
                        Utf8ToWide(Hex64(Fnv1a64(Narrow(folder) + "|" + std::to_string(FileSizeOf(pkgPath)))));
   EnsureDir(cache);
   std::vector<PkgEntry> written;
+  constexpr size_t kMaxExtractBytes = 2ull * 1024 * 1024 * 1024;
+  size_t extracted = 0;
   for (const auto& e : entries) {
+    if (written.size() >= 20000) break;
     std::string content;
     if (!ReadEntry(bytes, dataStart, e, content)) continue;
+    if (extracted + content.size() > kMaxExtractBytes) break;
     std::wstring target = MakeDirsFor(cache, e.path);
-    if (WriteFileBytes(target, content)) written.push_back(e);
+    if (target.empty()) continue;
+    if (WriteFileBytes(target, content)) {
+      extracted += content.size();
+      written.push_back(e);
+    }
   }
   for (const auto& e : written) {
     std::string base = e.path;

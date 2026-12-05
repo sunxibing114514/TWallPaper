@@ -36,7 +36,7 @@ class SpriteBatch {
   SpriteBatch(const SpriteBatch&) = delete;
   SpriteBatch& operator=(const SpriteBatch&) = delete;
 
-  bool valid() const { return vs_ != nullptr; }
+  bool valid() const;
   bool Begin(ID3D11RenderTargetView* rtv, UINT outW, UINT outH,
              float clearR, float clearG, float clearB, float clearA);
   void Draw(ID3D11ShaderResourceView* srv, float imgW, float imgH, const SpriteParams& p);
@@ -49,10 +49,13 @@ class SpriteBatch {
     float uv[2];
     float col[4];
   };
+  bool Init();
   void Flush();
   void SetBlend(bool additive);
 
   D3dDevice* d3d_ = nullptr;
+  bool initTried_ = false;
+  bool initOk_ = false;
   ComPtr<ID3D11VertexShader> vs_;
   ComPtr<ID3D11PixelShader> ps_;
   ComPtr<ID3D11InputLayout> il_;

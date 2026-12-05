@@ -495,6 +495,10 @@ void Engine::TickSceneLocked() {
     LOGE("render device lost: %u consecutive frames without a present", kDeadDevicePresents);
     RequestRedraw();
   }
+  if (windows == 0) {
+    WaitForSingleObject(wake_, kFrameWaitIdleMs);
+    return;
+  }
   ++presentedFrames_;
   const int fpsCap = fpsCap_;
   if (fpsCap > 0) {

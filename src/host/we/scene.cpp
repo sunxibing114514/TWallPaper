@@ -1,5 +1,6 @@
 #include "scene.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 
@@ -216,24 +217,58 @@ std::string ResolveTexture(const std::function<bool(const std::string&, std::str
   return ResolveTextureDepth(readFile, path, 0);
 }
 
+BlendMode ParseBlendName(const std::string& s) {
+  return ToLowerAscii(s) == "additive" ? BlendMode::Additive : BlendMode::Translucent;
+}
+
+BlendMode ResolveBlendDepth(const std::function<bool(const std::string&, std::string&)>& readFile,
+                            const std::string& path, int depth) {
+  if (depth > 4) return BlendMode::Translucent;
+  std::string content;
+  if (!ReadN(readFile, path, content)) return BlendMode::Translucent;
+  Json j;
+  if (!Json::Parse(content, j)) return BlendMode::Translucent;
+  if (j.Has("material")) {
+    std::string m = j["material"].AsString();
+    if (!m.empty()) return ResolveBlendDepth(readFile, m, depth + 1);
+  }
+  const Json& passes = j["passes"];
+  if (passes.IsArray() && passes.Size() > 0) {
+    const Json& last = passes[passes.Size() - 1];
+    if (last.Has("blending")) return ParseBlendName(last["blending"].AsString());
+  }
+  return BlendMode::Translucent;
+}
+
+BlendMode ResolveBlend(const std::function<bool(const std::string&, std::string&)>& readFile,
+                       const std::string& path) {
+  return ResolveBlendDepth(readFile, path, 0);
+}
+
 }  // namespace
 
 bool Scene::Parse(const std::string& jsonText,
                   const std::function<bool(const std::string&, std::string&)>& readFile, std::string* err) {
   Json root;
   if (!Json::Parse(jsonText, root, err)) return false;
+  bool autoProjection = false;
   if (root.Has("general") && root["general"].IsObject()) {
     const Json& g = root["general"];
     clearColor = ParseColor(g, "clearcolor", clearColor);
     if (g.Has("orthogonalprojection") && g["orthogonalprojection"].IsObject()) {
-      designSize.x = (float)g["orthogonalprojection"]["width"].AsDouble(designSize.x);
-      designSize.y = (float)g["orthogonalprojection"]["height"].AsDouble(designSize.y);
+      const Json& op = g["orthogonalprojection"];
+      autoProjection = op["auto"].AsBool(false) || !op.Has("width") || !op.Has("height");
+      designSize.x = (float)op["width"].AsDouble(designSize.x);
+      designSize.y = (float)op["height"].AsDouble(designSize.y);
+    } else {
+      autoProjection = true;
     }
     zoom = ParseNum(g, "zoom", zoom);
   }
   const Json& objs = root["objects"];
   if (!objs.IsArray()) return true;
   for (const Json& o : Arr(objs)) {
+    if (objects.size() >= 4096) break;
     if (!o.IsObject()) continue;
     SceneObject so;
     so.id = o["id"].AsInt(so.id);
@@ -264,7 +299,10 @@ bool Scene::Parse(const std::string& jsonText,
             }
           }
           std::string matPath = ij["material"].AsString();
-          if (!matPath.empty()) im.texturePath = ResolveTexture(readFile, matPath);
+          if (!matPath.empty()) {
+            im.texturePath = ResolveTexture(readFile, matPath);
+            im.blend = ResolveBlend(readFile, matPath);
+          }
         }
       }
       if (im.texturePath.empty()) im.texturePath = ResolveTexture(readFile, imgJsonPath);
@@ -281,7 +319,10 @@ bool Scene::Parse(const std::string& jsonText,
         if (Json::Parse(pj, pjson)) {
           p.maxCount = (float)pjson["maxcount"].AsInt(1000);
           std::string matPath = pjson["material"].AsString();
-          if (!matPath.empty()) p.texturePath = ResolveTexture(readFile, matPath);
+          if (!matPath.empty()) {
+            p.texturePath = ResolveTexture(readFile, matPath);
+            p.blend = ResolveBlend(readFile, matPath);
+          }
           const Json& ems = pjson["emitters"];
           if (ems.IsArray()) {
             for (const Json& e : Arr(ems)) {
@@ -294,6 +335,18 @@ bool Scene::Parse(const std::string& jsonText,
       }
     }
     objects.push_back(std::move(so));
+  }
+  if (autoProjection) {
+    float maxX = 0.0f, maxY = 0.0f;
+    for (const auto& so : objects) {
+      if (so.type != SceneObjectType::Image) continue;
+      const ImageObject& im = so.image;
+      if (!im.visible) continue;
+      maxX = std::max(maxX, std::fabs(im.origin.x) + im.size.x * 0.5f);
+      maxY = std::max(maxY, std::fabs(im.origin.y) + im.size.y * 0.5f);
+    }
+    if (maxX > 1.0f) designSize.x = maxX * 2.0f;
+    if (maxY > 1.0f) designSize.y = maxY * 2.0f;
   }
   return true;
 }

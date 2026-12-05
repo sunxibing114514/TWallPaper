@@ -23,13 +23,13 @@ class Reader {
     return true;
   }
   bool raw(void* dst, size_t n) {
-    if (i_ + n > n_) return false;
+    if (n > n_ - i_) return false;
     memcpy(dst, d_ + i_, n);
     i_ += n;
     return true;
   }
   bool consume(size_t n, const uint8_t*& out) {
-    if (i_ + n > n_) return false;
+    if (n > n_ - i_) return false;
     out = (const uint8_t*)d_ + i_;
     i_ += n;
     return true;
@@ -148,6 +148,8 @@ bool DecodeTex(const std::string& bytes, D3dDevice& d3d, Texture2DRes& out, std:
     if (!r.u32(compression) || !r.i32(uncompressedSize)) return fail("truncated mipmap");
   }
   if (!r.i32(compressedSize)) return fail("truncated mipmap");
+  if (compressedSize < 0) return fail("bad compressed size");
+  if (compression > 1) return fail("unsupported compression");
   if (compression == 0) uncompressedSize = compressedSize;
   if (uncompressedSize <= 0 || uncompressedSize > 256 * 1024 * 1024) return fail("bad mipmap size");
 
@@ -211,8 +213,8 @@ bool DecodeTex(const std::string& bytes, D3dDevice& d3d, Texture2DRes& out, std:
   out.tex = tex;
   out.width = w;
   out.height = h;
-  out.uvMaxX = (float)w / (float)texW;
-  out.uvMaxY = (float)h / (float)texH;
+  out.uvMaxX = w <= texW ? (float)w / (float)texW : 1.0f;
+  out.uvMaxY = h <= texH ? (float)h / (float)texH : 1.0f;
   return true;
 }
 
