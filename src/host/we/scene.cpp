@@ -182,15 +182,38 @@ void ParseEmitter(const Json& j, Emitter& out) {
   }
 }
 
+std::string ResolveTextureDepth(const std::function<bool(const std::string&, std::string&)>& readFile,
+                                const std::string& path, int depth) {
+  if (depth > 4) return Normalize(path);
+  std::string content;
+  if (!ReadN(readFile, path, content)) return Normalize(path);
+  Json j;
+  if (!Json::Parse(content, j)) return Normalize(path);
+  if (j.Has("material")) {
+    std::string mat = j["material"].AsString();
+    if (!mat.empty() && Normalize(mat) != Normalize(path)) {
+      std::string r = ResolveTextureDepth(readFile, mat, depth + 1);
+      if (!r.empty()) return r;
+    }
+  }
+  const Json& tex = j["textures"];
+  if (tex.IsArray() && tex.Size() >= 1) {
+    const Json& t0 = tex[0];
+    if (t0.IsString()) {
+      std::string s = Normalize(t0.AsString());
+      if (!s.empty()) return s;
+    }
+    if (t0.IsObject()) {
+      std::string s = Normalize(t0["name"].AsString());
+      if (!s.empty()) return s;
+    }
+  }
+  return Normalize(path);
+}
+
 std::string ResolveTexture(const std::function<bool(const std::string&, std::string&)>& readFile,
-                           const std::string& materialPath) {
-  std::string matJson;
-  if (!ReadN(readFile, materialPath, matJson)) return {};
-  Json mat;
-  if (!Json::Parse(matJson, mat)) return {};
-  const Json& tex = mat["textures"];
-  if (tex.IsArray() && tex.Size() >= 1) return Normalize(tex[0].AsString());
-  return {};
+                           const std::string& path) {
+  return ResolveTextureDepth(readFile, path, 0);
 }
 
 }  // namespace
