@@ -18,6 +18,7 @@ struct MediaItem {
   std::wstring path;
   std::wstring name;
   bool isVideo = false;
+  bool isScene = false;
   bool enabled = true;
   bool missing = false;
   bool unsupported = false;

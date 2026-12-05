@@ -624,6 +624,7 @@ void HostApp::ShowItemById(const std::string& id, bool fade) {
                    j.Set("itemId", id);
                    j.Set("name", Narrow(it.name));
                    j.Set("isVideo", it.isVideo);
+                   j.Set("isScene", it.isScene);
                    return j;
                  }());
   UpdateTrayState();
@@ -830,6 +831,7 @@ Json HostApp::BuildSnapshot() {
       // "path" is deliberately not sent: the panel never reads it, and one absolute path per item is
       // most of a multi-megabyte snapshot for a large library.
       o.Set("isVideo", it.isVideo);
+      o.Set("isScene", it.isScene);
       o.Set("enabled", it.enabled);
       o.Set("missing", it.missing);
       // Never stat the thumbnail here. This loop runs on the UI thread for every snapshot (connect,

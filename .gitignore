@@ -12,3 +12,5 @@ CMakeFiles/
 *.dll
 *.lib
 *.exp
+
+_research/

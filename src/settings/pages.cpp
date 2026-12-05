@@ -290,7 +290,9 @@ float FolderPage(Ui& ui, const Palette& pal, SettingsState& st, Actions& act, fl
         ui.drawBitmap(bmp, image);
       } else {
         ui.fill(image, 8, pal.surfaceContainerHigh);
-        ui.text(image, it["isVideo"].AsBool() ? L"▶" : L"图", 26, pal.onSurfaceVariant, 1);
+        const bool isScene = it["isScene"].AsBool();
+        const bool isVideo = it["isVideo"].AsBool();
+        ui.text(image, isScene ? L"场" : (isVideo ? L"▶" : L"图"), 26, pal.onSurfaceVariant, 1);
       }
       if (it["missing"].AsBool()) {
         ui.fill(image, 8, pal.error, 0.35f);

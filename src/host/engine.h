@@ -15,6 +15,7 @@
 #include "library/library.h"
 #include "media/video.h"
 #include "render/d3d.h"
+#include "we/render.h"
 
 namespace tw {
 
@@ -38,6 +39,7 @@ class Engine {
     bool paused = false;
     bool hasItem = false;
     bool isVideo = false;
+    bool isScene = false;
     bool hwDecode = false;
     std::string decodeMode = "none";  // none|hardware|software
     std::string topology = "Unknown";
@@ -96,6 +98,7 @@ class Engine {
   void RequestNextLocked(const char* why);
   void DrawOnceLocked();
   void TickVideoLocked();
+  void TickSceneLocked();
   // Copies the media state into the status snapshot. Call with stateMu_ held; it only ever takes
   // statusMu_, so GetStatus() on the UI thread never waits on the render lock.
   void PublishStatusLocked();
@@ -136,6 +139,9 @@ class Engine {
   // audio feeder must be stopped on the render thread, so SetPaused() only flips paused_ and the loop
   // here applies the transition to the player.
   bool playerPaused_ = false;
+  std::unique_ptr<ScenePlayer> scene_;
+  bool isScene_ = false;
+  ULONGLONG sceneLastMs_ = 0;
   Texture2DRes image_;
   Texture2DRes prevCopy_;
   bool havePrev_ = false;

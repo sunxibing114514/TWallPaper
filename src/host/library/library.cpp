@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 
@@ -15,6 +16,7 @@
 #include "common/raii.h"
 #include "common/paths.h"
 #include "common/util.h"
+#include "common/json.h"
 #include "media/video.h"
 
 #pragma comment(lib, "windowscodecs.lib")
@@ -23,6 +25,26 @@ namespace tw {
 namespace {
 
 constexpr size_t kThumbRequestsPerScan = 40;  // bounds the background thumbnail backlog per scan
+
+bool IsSceneWallpaperDir(const std::wstring& dir) {
+  std::wstring pj = dir + L"\\project.json";
+  FILE* f = nullptr;
+  if (_wfopen_s(&f, pj.c_str(), L"rb") != 0 || !f) return false;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n <= 0 || n > 4 * 1024 * 1024) {
+    fclose(f);
+    return false;
+  }
+  std::string buf((size_t)n, '\0');
+  size_t rd = fread(buf.data(), 1, (size_t)n, f);
+  fclose(f);
+  buf.resize(rd);
+  Json j;
+  if (!Json::Parse(buf, j)) return false;
+  return j["type"].AsString() == "scene";
+}
 
 // Case-insensitive key for MediaItem paths: NTFS is case-insensitive, so "C:\Pics\A.JPG" and
 // "C:\pics\a.jpg" are the same file and must map to the same item.
@@ -310,7 +332,20 @@ void Library::RescanAsync() {
         continue;
       }
       do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+          std::wstring sub = dir + L"\\" + fd.cFileName;
+          if (fd.cFileName[0] == L'.') continue;
+          if (!IsSceneWallpaperDir(sub)) continue;
+          MediaItem it;
+          it.folderId = f.id;
+          it.name = fd.cFileName;
+          it.path = sub;
+          it.isScene = true;
+          it.id = MakeItemId(f.id, std::string("scene:") + Narrow(fd.cFileName));
+          all.push_back(std::move(it));
+          ++fs.items;
+          continue;
+        }
         std::wstring ext = ExtOf(fd.cFileName);
         const bool img = IsImageExt(ext), vid = IsVideoExt(ext);
         if (!img && !vid) continue;
@@ -342,7 +377,7 @@ void Library::RescanAsync() {
     size_t queued = 0;
     for (const auto& it : scanned) {
       if (queued >= kThumbRequestsPerScan) break;
-      if (it.isVideo || HasThumb(it)) continue;
+      if (it.isScene || it.isVideo || HasThumb(it)) continue;
       RequestThumb(it);
       ++queued;
     }

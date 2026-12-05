@@ -56,6 +56,10 @@ set(HOST_SOURCES
   src/host/desktop/monitors.cpp
   src/host/desktop/mounter.cpp
   src/host/render/d3d.cpp
+  src/host/render/sprite.cpp
+  src/host/we/pkg.cpp
+  src/host/we/scene.cpp
+  src/host/we/render.cpp
   src/host/media/video.cpp
   src/host/library/library.cpp
   src/host/library/watcher.cpp

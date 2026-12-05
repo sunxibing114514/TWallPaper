@@ -9,6 +9,7 @@
 #include "common/log.h"
 #include "common/paths.h"
 #include "common/util.h"
+#include "we/render.h"
 
 #pragma comment(lib, "psapi.lib")
 
@@ -113,6 +114,7 @@ void Engine::PublishStatusLocked() {
   s.paused = paused_;
   s.hasItem = hasItem_;
   s.isVideo = isVideo_;
+  s.isScene = isScene_;
   s.hwDecode = hwMode_;
   s.decodeMode = decodeMode_;
   // This runs on every frame of the render loop. Item name and error only change when the item does,
@@ -248,6 +250,7 @@ bool Engine::LoadItem(const MediaItem& item, bool fade) {
   item_ = item;
   hasItem_ = true;
   isVideo_ = item.isVideo;
+  isScene_ = item.isScene;
   decodeMode_ = "none";
 
   eff_ = deps_.cfg->Resolve(item.folderId, item.id);
@@ -256,7 +259,18 @@ bool Engine::LoadItem(const MediaItem& item, bool fade) {
   openedCapH_ = item.isVideo ? capH : -1;
   openedHw_ = cfgSnap.playback.hardwareDecode;
 
-  if (item.isVideo) {
+  if (item.isScene) {
+    auto s = std::make_unique<ScenePlayer>();
+    std::string serr;
+    if (!s->Open(*deps_.d3d, item.path, &serr)) {
+      LOGE("scene open failed: %s (%s)", Narrow(item.name).c_str(), serr.c_str());
+      SetError(serr.empty() ? "场景壁纸加载失败" : serr);
+      return false;
+    }
+    scene_ = std::move(s);
+    sceneLastMs_ = GetTickCount64();
+    decodeMode_ = "scene";
+  } else if (item.isVideo) {
     auto p = std::make_unique<VideoPlayer>();
     std::string err;
     if (!p->Open(*deps_.d3d, item.path, capH, cfgSnap.playback.hardwareDecode, !eff_.mute,
@@ -307,7 +321,12 @@ void Engine::CloseMediaLocked() {
     player_->Close();
     player_.reset();
   }
+  if (scene_) {
+    scene_->Close();
+    scene_.reset();
+  }
   playerPaused_ = false;
+  isScene_ = false;
   image_ = Texture2DRes{};
   decodeMode_ = "none";
   lastPresentHns_ = 0;
@@ -382,7 +401,7 @@ void Engine::DrawFrameLocked(ID3D11ShaderResourceView* srv, UINT w, UINT h, floa
 
 void Engine::DrawOnceLocked() {
   if (!hasItem_) return;
-  if (isVideo_) return;
+  if (isVideo_ || isScene_) return;
   if (!image_.valid()) return;
   float alpha = 1.0f;
   if (fadeMs_ > 0) {
@@ -455,11 +474,39 @@ void Engine::TickVideoLocked() {
   DrawFrameLocked(srv, player_->width(), player_->height(), alpha);
 }
 
+void Engine::TickSceneLocked() {
+  if (!scene_ || !deps_.mounter) return;
+  const ULONGLONG now = GetTickCount64();
+  float dt = sceneLastMs_ ? (float)(now - sceneLastMs_) / 1000.0f : 0.0f;
+  sceneLastMs_ = now;
+  scene_->Update(dt);
+  unsigned windows = 0, presented = 0;
+  deps_.mounter->ForEachWindow([&](WallWindow& win) {
+    if (!win.rtv()) return;
+    ++windows;
+    scene_->DrawWindow(win.rtv(), win.width(), win.height());
+    if (win.Present(true)) ++presented;
+  });
+  if (presented > 0) {
+    presentFails_ = 0;
+  } else if (windows > 0 && ++presentFails_ >= kDeadDevicePresents) {
+    presentFails_ = 0;
+    deviceLost_ = true;
+    LOGE("render device lost: %u consecutive frames without a present", kDeadDevicePresents);
+    RequestRedraw();
+  }
+  ++presentedFrames_;
+  const int fpsCap = fpsCap_;
+  if (fpsCap > 0) {
+    const ULONGLONG frameMs = 1000 / (ULONGLONG)fpsCap;
+    const ULONGLONG elapsed = GetTickCount64() - now;
+    if (elapsed < frameMs) WaitForSingleObject(wake_, (DWORD)(frameMs - elapsed));
+  }
+}
+
 void Engine::SetLowPower(bool on) {
   if (lowPower_.exchange(on) != on) OnConfigChanged();
 }
-
-bool Engine::TakeNeedsNext() { return needsNext_.exchange(false); }
 
 bool Engine::TakeDeviceLost() { return deviceLost_.exchange(false); }
 
@@ -509,6 +556,7 @@ void Engine::ThreadMain() {
       hasItem_ = false;
       item_ = MediaItem{};
       isVideo_ = false;
+      isScene_ = false;
       // A close is not a failure: forget the streak and any queued "next" so switching the wallpaper
       // back on starts from a clean pick instead of racing the fail path.
       failStreak_ = 0;
@@ -570,6 +618,10 @@ void Engine::ThreadMain() {
     }
     if (isVideo_ && player_) {
       TickVideoLocked();
+      continue;
+    }
+    if (isScene_ && scene_) {
+      TickSceneLocked();
       continue;
     }
     if (!isVideo_ && hasItem_) {
