@@ -23,6 +23,8 @@ struct Texture2DRes {
   ComPtr<ID3D11RenderTargetView> rtv;
   UINT width = 0;
   UINT height = 0;
+  float uvMaxX = 1.0f;
+  float uvMaxY = 1.0f;
   bool valid() const { return tex && srv; }
 };
 

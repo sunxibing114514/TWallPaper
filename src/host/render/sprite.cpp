@@ -160,10 +160,10 @@ void SpriteBatch::Draw(ID3D11ShaderResourceView* srv, float imgW, float imgH, co
     const float py = (p.y + ry) / (float)outH_;
     t.pos[0] = px * 2.0f - 1.0f;
     t.pos[1] = 1.0f - py * 2.0f;
-    float u = xs[ci] < 0 ? 0.0f : 1.0f;
-    float w = ys[cj] < 0 ? 0.0f : 1.0f;
-    if (p.flipX) u = 1.0f - u;
-    if (p.flipY) w = 1.0f - w;
+    float u = xs[ci] < 0 ? 0.0f : p.uvMaxX;
+    float w = ys[cj] < 0 ? 0.0f : p.uvMaxY;
+    if (p.flipX) u = p.uvMaxX - u;
+    if (p.flipY) w = p.uvMaxY - w;
     t.uv[0] = u;
     t.uv[1] = w;
     t.col[0] = cr;

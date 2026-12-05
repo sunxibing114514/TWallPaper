@@ -59,6 +59,7 @@ set(HOST_SOURCES
   src/host/render/sprite.cpp
   src/host/we/pkg.cpp
   src/host/we/scene.cpp
+  src/host/we/tex.cpp
   src/host/we/render.cpp
   src/host/media/video.cpp
   src/host/library/library.cpp

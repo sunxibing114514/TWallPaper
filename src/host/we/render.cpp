@@ -10,6 +10,7 @@
 #include "common/log.h"
 #include "common/util.h"
 #include "we/pkg.h"
+#include "we/tex.h"
 
 namespace tw {
 namespace {
@@ -19,6 +20,22 @@ constexpr float kMaxDt = 0.1f;
 float RandF(float a, float b) {
   float t = (float)rand() / (float)RAND_MAX;
   return a + (b - a) * t;
+}
+
+bool ReadWholeFile(const std::wstring& path, std::string& out) {
+  FILE* f = nullptr;
+  if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return false;
+  fseek(f, 0, SEEK_END);
+  long n = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  if (n < 0 || n > 512 * 1024 * 1024) {
+    fclose(f);
+    return false;
+  }
+  out.assign((size_t)n, '\0');
+  size_t rd = n > 0 ? fread(out.data(), 1, (size_t)n, f) : 0;
+  fclose(f);
+  return rd == (size_t)n;
 }
 
 }  // namespace
@@ -86,7 +103,14 @@ Texture2DRes* ScenePlayer::Texture(const std::string& relPath) {
   for (const auto& p : candidates) {
     if (!FileExists(p)) continue;
     res = Texture2DRes{};
-    if (d3d_->LoadImage(p, res, &err) && res.valid()) {
+    bool ok = false;
+    if (ExtOf(p) == L".tex") {
+      std::string bytes;
+      if (ReadWholeFile(p, bytes)) ok = DecodeTex(bytes, *d3d_, res, &err);
+    } else {
+      ok = d3d_->LoadImage(p, res, &err);
+    }
+    if (ok && res.valid()) {
       auto ins = textures_.emplace(relPath, std::move(res));
       return ins.first->second.valid() ? &ins.first->second : nullptr;
     }
@@ -328,6 +352,8 @@ void ScenePlayer::DrawWindow(ID3D11RenderTargetView* rtv, UINT outW, UINT outH) 
       sp.tintG = im.tint.g;
       sp.tintB = im.tint.b;
       sp.tintA = im.tint.a;
+      sp.uvMaxX = tex->uvMaxX;
+      sp.uvMaxY = tex->uvMaxY;
       sp.additive = im.blend == BlendMode::Additive;
       float w = im.size.x > 0.0f ? im.size.x : (float)tex->width;
       float h = im.size.y > 0.0f ? im.size.y : (float)tex->height;

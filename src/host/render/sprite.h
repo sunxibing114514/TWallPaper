@@ -7,6 +7,8 @@
 
 namespace tw {
 
+class D3dDevice;
+
 struct SpriteParams {
   float x = 0.0f;
   float y = 0.0f;
@@ -23,6 +25,8 @@ struct SpriteParams {
   bool additive = false;
   bool flipX = false;
   bool flipY = false;
+  float uvMaxX = 1.0f;
+  float uvMaxY = 1.0f;
 };
 
 class SpriteBatch {
